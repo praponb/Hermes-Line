@@ -75,7 +75,7 @@ services:
     entrypoint: ["python3", "-m", "finops", "web", "--host", "127.0.0.1", "--port", "8650"]
 
   finops-tunnel:
-    image: cloudflare/cloudflared:2026.10.0
+    image: cloudflare/cloudflared:2026.11.2
     container_name: hermes-finops-tunnel
     restart: unless-stopped
     network_mode: host
