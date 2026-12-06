@@ -38,17 +38,21 @@ Open follow-ups are tracked in [PENDING.md](PENDING.md).
 
 | What | URL | Notes |
 | --- | --- | --- |
-| FinOps dashboard | <https://finops.praponb.com> | Cloudflare Access login |
+| FinOps dashboard | <https://finops.praponb.com> | Cloudflare Access login; demo data (`Demo-Lakehouse`) |
 | Hermes dashboard | <http://localhost:9119> | Through an SSH tunnel |
 | Code on GitHub | <https://github.com/praponb/Hermes-Line> | Private |
 | Databricks | <https://8259554454724321.1.gcp.databricks.com> | Workspace |
 | LINE console | <https://developers.line.biz/console/> | Webhook settings |
 
-- **FinOps dashboard:** charts and tables from the audit history (last 30
-  days, Bangkok time). Cloudflare Access app `finops` (policy "Owner only")
-  lets only prapon@gmail.com in, with a one-time code or another login
-  method set up in Zero Trust. It is also reachable directly over an SSH
-  tunnel: `ssh -L 8650:localhost:8650 prapon@192.168.1.49`, then
+- **FinOps dashboard:** charts, checked inventory (Delta tables + compute/SQL
+  warehouses), and findings from the audit history (last 30 days, Bangkok
+  time). Cloudflare Access app `finops` (policy "Owner only") lets only
+  prapon@gmail.com in, with a one-time code or another login method set up in
+  Zero Trust. `finops.praponb.com` currently serves the **demo dashboard**
+  (`Demo-Lakehouse`, port `8651`); see [Demo dashboard](#demo-dashboard). The
+  real `Production-Lakehouse` dashboard runs on `127.0.0.1:8650` and is
+  reachable over an SSH tunnel:
+  `ssh -L 8650:localhost:8650 prapon@192.168.1.49`, then
   <http://localhost:8650>.
 - **Hermes dashboard:** it listens on the server only (`127.0.0.1:9119`)
   because it stores API keys. Open the tunnel first and keep it open:
@@ -246,7 +250,8 @@ Hermes and the auditor run together in one container on `192.168.1.49`
 - `finops-web`: FinOps dashboard on `127.0.0.1:8650`, with only
   `~/.hermes/audit` mounted, read-only
 - `finops-tunnel`: tunnel `hermes-finops`, `finops.praponb.com` →
-  `localhost:8650` (`deploy/finops-tunnel.yml`). Cloudflare Access app
+  `localhost:8651` (`deploy/finops-tunnel.yml`, the [demo dashboard](#demo-dashboard);
+  real `finops-web` stays on `localhost:8650`). Cloudflare Access app
   `finops` allows only prapon@gmail.com, and cloudflared rejects requests
   without a valid Access token for that app.
 

@@ -2,6 +2,16 @@
 
 Last updated: 2026-12-06. Times are Bangkok time.
 
+## Temporary
+
+- **7. Demo dashboard on finops.praponb.com.** Rebuilt on 2026-12-06 with the
+  upgraded inventory views (`Demo-Lakehouse`, runs through 2026-12-04) on
+  `127.0.0.1:8651` (`hermes-finops-demo`). The real `Production-Lakehouse`
+  dashboard (`finops-web`) continues running on `127.0.0.1:8650`, and the
+  scheduled audit + LINE reports are unaffected. Rebuild demo data periodically
+  (stale warning triggers >4 days after latest run) or switch `finops-tunnel.yml`
+  back to `8650` when desired; see [Demo dashboard](README.md#demo-dashboard).
+
 ## Optional
 
 - **2. Remaining Mac clean-up.** `~/hermes-backup-migrate-20261013.zip` has
