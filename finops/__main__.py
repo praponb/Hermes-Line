@@ -44,7 +44,8 @@ def make_run_id(now_local: datetime) -> str:
 def load_warehouses(run_dir: Path) -> list[dict]:
     warehouses = []
     for path in sorted(run_dir.glob("warehouses_*.json")):
-        warehouses += json.loads(path.read_text() or "[]")
+        if not path.name.endswith(".raw.json"):
+            warehouses += json.loads(path.read_text() or "[]")
     return warehouses
 
 
