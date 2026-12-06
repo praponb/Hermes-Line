@@ -4,9 +4,7 @@
 # cloudflared also drops any request that lacks a valid Access token for that app.
 ingress:
   - hostname: finops.praponb.com
-    # Demo dashboard (container hermes-finops-demo, rebuilt data in ~/hermes-demo).
-    # The real dashboard (finops-web) stays live on 8650 (reachable via SSH tunnel).
-    service: http://127.0.0.1:8651
+    service: http://127.0.0.1:8650
     originRequest:
       access:
         required: true

@@ -1,7 +1,8 @@
-# Shared helpers for the FinOps collectors. Sourced, not executed. Bash 3.2 compatible (macOS /bin/bash).
+# Shared helpers for the GCP FinOps collectors. Sourced, not executed. Bash 3.2 compatible (macOS /bin/bash).
 # Callers must export RUN_DIR (ephemeral buffer dir) and may export FINOPS_DEADLINE (epoch seconds).
 
 CLI_TIMEOUT=${CLI_TIMEOUT:-120}
+export CLOUDSDK_METRICS_ENVIRONMENT="${CLOUDSDK_METRICS_ENVIRONMENT:-datacloud.hermes}"
 
 log() {
   [ -n "${FINOPS_VERBOSE:-}" ] && printf '[finops %s] %s\n' "$(date +%H:%M:%S)" "$*" >&2
@@ -32,32 +33,20 @@ past_deadline() {
   [ "$(date +%s)" -ge "${FINOPS_DEADLINE:-9999999999}" ]
 }
 
-# sql_rows PROFILE WAREHOUSE_ID STATEMENT : print the result as a JSON array of row objects.
-# Uses the Statement Execution API (the CLI has no `sql execute` command).
-sql_rows() {
-  local profile=$1 warehouse=$2 statement=$3 resp state id polls=0
-  resp=$(with_timeout "$CLI_TIMEOUT" databricks api post /api/2.0/sql/statements -p "$profile" --json "$(
-    jq -nc --arg w "$warehouse" --arg s "$statement" \
-      '{warehouse_id: $w, statement: $s, wait_timeout: "50s", on_wait_timeout: "CONTINUE",
-        format: "JSON_ARRAY", disposition: "INLINE"}'
-  )") || return 1
-  state=$(jq -r '.status.state' <<<"$resp")
-  id=$(jq -r '.statement_id' <<<"$resp")
-  while [ "$state" = PENDING ] || [ "$state" = RUNNING ]; do
-    polls=$((polls + 1))
-    if [ "$polls" -gt 24 ] || past_deadline; then
-      with_timeout 30 databricks api post "/api/2.0/sql/statements/$id/cancel" -p "$profile" >/dev/null 2>&1 || true
-      echo "statement still $state after polling; cancelled" >&2
-      return 1
-    fi
-    sleep 5
-    resp=$(with_timeout "$CLI_TIMEOUT" databricks api get "/api/2.0/sql/statements/$id" -p "$profile") || return 1
-    state=$(jq -r '.status.state' <<<"$resp")
-  done
-  if [ "$state" != SUCCEEDED ]; then
-    jq -r '.status.error.message // .status.state' <<<"$resp" >&2
-    return 1
+# gcp_token : fetch and cache a short-lived OAuth access token for REST API calls (never printed to logs).
+gcp_token() {
+  if [ -z "${_GCP_TOKEN:-}" ]; then
+    _GCP_TOKEN=$(with_timeout 60 gcloud auth print-access-token --quiet 2>"$RUN_DIR/token.err") || return 1
   fi
-  jq -c '[.manifest.schema.columns[].name] as $c
-    | [(.result.data_array // [])[] | [$c, .] | transpose | map({(.[0]): .[1]}) | add]' <<<"$resp"
+  printf '%s' "$_GCP_TOKEN"
+}
+
+# gcp_get URL : authenticated read-only GET against a Google Cloud REST endpoint.
+gcp_get() {
+  local url=$1 token
+  token=$(gcp_token) || return 1
+  with_timeout "$CLI_TIMEOUT" curl -fsS \
+    -H "Authorization: Bearer $token" \
+    -H "Accept: application/json" \
+    "$url"
 }

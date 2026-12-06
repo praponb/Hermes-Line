@@ -1,4 +1,4 @@
-"""Read-only web dashboard over the audit history DB.
+"""Read-only web dashboard over the GCP Lakehouse audit history DB.
 
 Listens on localhost only; on the server a Cloudflare tunnel publishes it behind Cloudflare Access.
 """
@@ -73,6 +73,8 @@ class TableInventoryRow:
     reclaimable_space_gb: float
     status: str
     last_commit_utc: str | None
+    resource_kind: str = "bigquery"
+    details: str = ""
 
 
 @dataclass
@@ -138,21 +140,34 @@ def load(conn: sqlite3.Connection, cfg: Config, now_utc: datetime, days: int = D
                 "SELECT platform, resource_type, resource_name, state, size_label, auto_stop_mins,"
                 " status, violations FROM compute_inventory WHERE run_id = ?"
                 " ORDER BY CASE status WHEN 'ALERT' THEN 0 WHEN 'FLAGGED' THEN 1 ELSE 2 END,"
-                " resource_type, resource_name",
+                " resource_type, resource_name DESC",
                 (latest.run_id,),
             )
         ]
     table_inv: list[TableInventoryRow] = []
     if _has_table(conn, "table_inventory"):
-        table_inv = [
-            TableInventoryRow(*row)
-            for row in conn.execute(
-                "SELECT table_identifier, file_count, size_gb, avg_file_size_mb, stale_snapshots_count,"
-                " reclaimable_space_gb, status, last_commit_utc FROM table_inventory WHERE run_id = ?"
-                " ORDER BY CASE status WHEN 'HEALTHY' THEN 1 ELSE 0 END, table_identifier",
-                (latest.run_id,),
-            )
-        ]
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(table_inventory)")}
+        if "resource_kind" in cols and "details" in cols:
+            table_inv = [
+                TableInventoryRow(*row)
+                for row in conn.execute(
+                    "SELECT table_identifier, file_count, size_gb, avg_file_size_mb, stale_snapshots_count,"
+                    " reclaimable_space_gb, status, last_commit_utc, resource_kind, details"
+                    " FROM table_inventory WHERE run_id = ?"
+                    " ORDER BY resource_kind, CASE status WHEN 'HEALTHY' THEN 1 ELSE 0 END, table_identifier",
+                    (latest.run_id,),
+                )
+            ]
+        else:
+            table_inv = [
+                TableInventoryRow(*row)
+                for row in conn.execute(
+                    "SELECT table_identifier, file_count, size_gb, avg_file_size_mb, stale_snapshots_count,"
+                    " reclaimable_space_gb, status, last_commit_utc FROM table_inventory WHERE run_id = ?"
+                    " ORDER BY CASE status WHEN 'HEALTHY' THEN 1 ELSE 0 END, table_identifier",
+                    (latest.run_id,),
+                )
+            ]
     trend = trends.compute(conn, cfg, latest.run_id, latest.waste_usd, latest.ts_utc)
     return Dashboard(runs, compute, storage, trend, compute_inv, table_inv)
 
@@ -176,18 +191,20 @@ def _size_gb(gb: float) -> str:
     return f"{gb:,.2f} GB"
 
 
-def _avg_file_mb(mb: float) -> str:
-    if mb <= 0:
-        return "0 B"
-    if mb < 1:
-        return f"{mb * 1024:,.1f} KB"
-    return f"{mb:,.1f} MB"
-
-
-def _auto_stop(mins: int | None) -> str:
-    if mins is None:
+def _duration_or_ttl(c: ComputeInventoryRow) -> str:
+    if c.resource_type == "batch":
+        return "–" if c.auto_stop_mins is None else f"{c.auto_stop_mins} min"
+    if c.auto_stop_mins is None:
         return "None"
-    return "Off" if mins == 0 else f"{mins} min"
+    return "Off" if c.auto_stop_mins == 0 else f"{c.auto_stop_mins} min"
+
+
+def _service_label(c: ComputeInventoryRow) -> str:
+    return {
+        "dataproc": "Dataproc Cluster",
+        "dataproc-serverless": "Serverless Spark",
+        "gce": "Compute Engine",
+    }.get(c.platform, c.platform.title())
 
 
 def _local(cfg: Config, ts: datetime, fmt: str = "%a %d %b %H:%M") -> str:
@@ -198,7 +215,7 @@ def _badge(status: str) -> str:
     upper = status.upper()
     if upper in {"HEALTHY", "ALL CLEAR"}:
         cls = "badge ok"
-    elif upper in {"ALERT", "BOTH"}:
+    elif upper in {"ALERT", "FAILED"}:
         cls = "badge alert"
     else:
         cls = "badge warn"
@@ -232,7 +249,7 @@ def _waste_chart(cfg: Config, runs: list[Run]) -> str:
         x = left + step * i + (step - bar_w) / 2
         bar_h = max(plot_h * r.waste_usd / scale, 1)
         cls = "bar alert" if r.waste_usd > budget else "bar"
-        tip = f"{_local(cfg, r.ts_utc)} · {_usd(r.waste_usd)}/day · {r.compute_flagged} clusters flagged"
+        tip = f"{_local(cfg, r.ts_utc)} · {_usd(r.waste_usd)}/day · {r.compute_flagged} compute flagged"
         parts.append(
             f'<rect class="{cls}" x="{x:.1f}" y="{y(0) - bar_h:.1f}" width="{bar_w:.1f}" height="{bar_h:.1f}"'
             f' rx="2"><title>{html.escape(tip)}</title></rect>'
@@ -296,19 +313,30 @@ def _table(
 def _compute_tile_sub(d: Dashboard) -> str:
     if not d.compute_inventory:
         return "latest run"
+    batches = sum(1 for c in d.compute_inventory if c.resource_type == "batch")
     clusters = sum(1 for c in d.compute_inventory if c.resource_type == "cluster")
-    warehouses = sum(1 for c in d.compute_inventory if c.resource_type == "warehouse")
-    parts = [f"{clusters} cluster{'s' if clusters != 1 else ''}"]
-    if warehouses:
-        parts.append(f"{warehouses} warehouse{'s' if warehouses != 1 else ''}")
+    vms = sum(1 for c in d.compute_inventory if c.resource_type == "vm")
+    parts = []
+    if batches:
+        parts.append(f"{batches} Spark batch{'es' if batches != 1 else ''}")
+    if clusters or not parts:
+        parts.append(f"{clusters} cluster{'s' if clusters != 1 else ''}")
+    if vms:
+        parts.append(f"{vms} VM{'s' if vms != 1 else ''}")
     return " · ".join(parts) + " checked"
 
 
 def _storage_tile_sub(d: Dashboard) -> str:
     if not d.table_inventory:
-        return f"{len(d.storage)} tables"
-    total_gb = sum(t.size_gb for t in d.table_inventory)
-    return f"{len(d.storage)} of {len(d.table_inventory)} tables · {_size_gb(total_gb)} total"
+        return f"{len(d.storage)} flagged"
+    bq = [t for t in d.table_inventory if t.resource_kind != "gcs"]
+    gcs = [t for t in d.table_inventory if t.resource_kind == "gcs"]
+    parts = []
+    if bq:
+        parts.append(f"{len(bq)} BQ table{'s' if len(bq) != 1 else ''}")
+    if gcs:
+        parts.append(f"{len(gcs)} GCS bucket{'s' if len(gcs) != 1 else ''}")
+    return " · ".join(parts) + " checked"
 
 
 def render(cfg: Config, d: Dashboard, user: str | None, now_utc: datetime) -> str:
@@ -341,46 +369,68 @@ def render(cfg: Config, d: Dashboard, user: str | None, now_utc: datetime) -> st
         tiles = "".join(
             [
                 _tile("Est. daily waste", _usd(latest.waste_usd), vs, t.runaway or t.over_budget),
-                _tile("Clusters flagged", str(latest.compute_flagged), _compute_tile_sub(d)),
-                _tile("Storage flagged", f"{latest.storage_flagged_gb:,.1f} GB", _storage_tile_sub(d)),
+                _tile("Compute flagged", str(latest.compute_flagged), _compute_tile_sub(d)),
+                _tile("Storage findings", str(len(d.storage)), _storage_tile_sub(d)),
                 _tile("Runs", str(len(d.runs)), f"last {DAYS} days"),
             ]
         )
         inv_sections = ""
-        if d.table_inventory:
-            table_inv = _table(
-                ["Table", "Status", "Files", "Total size", "Avg file", "Stale commits", "Last commit (Bangkok)"],
+        bq_rows = [r for r in d.table_inventory if r.resource_kind != "gcs"]
+        gcs_rows = [r for r in d.table_inventory if r.resource_kind == "gcs"]
+        if bq_rows:
+            bq_table = _table(
+                ["BigQuery table", "Status", "Rows", "Size", "Partition / Cluster", "Last modified (Bangkok)"],
                 [
                     [
                         r.table,
                         _badge(r.status),
                         f"{r.file_count:,}",
                         _size_gb(r.size_gb),
-                        _avg_file_mb(r.avg_file_size_mb),
-                        f"{r.stale_snapshots_count:,}",
+                        r.details or "–",
                         _local(cfg, _utc(r.last_commit_utc)) if r.last_commit_utc else "–",
                     ]
-                    for r in d.table_inventory
+                    for r in bq_rows
                 ],
-                {2, 3, 4, 5},
+                {2, 3},
                 "",
-                region_id="h-table-inv",
+                region_id="h-bq-inv",
                 raw_cols={1},
             )
             inv_sections += (
-                f'<section class="card"><h2 id="h-table-inv">Delta tables · {len(d.table_inventory)} checked</h2>'
-                f"{table_inv}</section>"
+                f'<section class="card"><h2 id="h-bq-inv">BigQuery tables · {len(bq_rows)} checked</h2>'
+                f"{bq_table}</section>"
+            )
+        if gcs_rows:
+            gcs_table = _table(
+                ["GCS bucket", "Status", "Lifecycle rules", "Configuration"],
+                [
+                    [
+                        r.table,
+                        _badge(r.status),
+                        f"{r.file_count:,}",
+                        r.details or "–",
+                    ]
+                    for r in gcs_rows
+                ],
+                {2},
+                "",
+                region_id="h-gcs-inv",
+                raw_cols={1},
+            )
+            inv_sections += (
+                f'<section class="card"><h2 id="h-gcs-inv">Cloud Storage buckets · {len(gcs_rows)} checked</h2>'
+                f"{gcs_table}</section>"
             )
         if d.compute_inventory:
             compute_inv = _table(
-                ["Resource", "Type", "State", "Size", "Auto-stop", "Status", "Notes"],
+                ["Resource", "Service", "State", "Size / Usage", "TTL / Runtime", "Status", "Notes"],
                 [
                     [
                         c.resource_name,
-                        "SQL Warehouse" if c.resource_type == "warehouse" else c.platform.title(),
+                        _service_label(c),
                         c.state,
                         c.size_label,
-                        _auto_stop(c.auto_stop_mins),
+                        _duration_or_ttl(c),
                         _badge(c.status),
                         c.violations or "–",
                     ]
@@ -392,35 +442,34 @@ def render(cfg: Config, d: Dashboard, user: str | None, now_utc: datetime) -> st
                 raw_cols={5},
             )
             inv_sections += (
-                f'<section class="card"><h2 id="h-compute-inv">Compute &amp; SQL warehouses · '
+                f'<section class="card"><h2 id="h-compute-inv">GCP Compute &amp; Serverless Spark · '
                 f"{len(d.compute_inventory)} checked</h2>{compute_inv}</section>"
             )
         compute = _table(
-            ["Cluster", "Violations", "Rate/hour", "Runtime (h)"],
+            ["Resource", "Violations", "Rate/hour", "Runtime (h)"],
             [[c.cluster_name, c.violations, _usd(c.hourly_rate_usd), _num(c.runtime_hours)] for c in d.compute],
             {2, 3},
             "No compute findings in the latest run.",
             region_id="h-compute",
         )
         storage = _table(
-            ["Table", "Action", "Files", "Avg file (MB)", "Stale commits", "Reclaimable (GB)"],
+            ["Resource", "Action", "Rows / Rules", "Stale days", "Reclaimable (GB)"],
             [
                 [
                     s.table,
                     s.recommended_action,
                     f"{s.file_count:,}",
-                    _num(s.avg_file_size_mb),
                     _num(s.stale_snapshots_count, ","),
                     _num(s.reclaimable_space_gb),
                 ]
                 for s in d.storage
             ],
-            {2, 3, 4, 5},
+            {2, 3, 4},
             "No storage findings in the latest run.",
             region_id="h-storage",
         )
         runs = _table(
-            ["Run (Bangkok time)", "Run ID", "Clusters", "Storage (GB)", "Waste/day", "Duration (s)"],
+            ["Run (Bangkok time)", "Run ID", "Compute", "Storage (GB)", "Waste/day", "Duration (s)"],
             [
                 [
                     _local(cfg, r.ts_utc),
@@ -451,14 +500,14 @@ def render(cfg: Config, d: Dashboard, user: str | None, now_utc: datetime) -> st
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<title>Lakehouse FinOps</title>
+<title>GCP Lakehouse FinOps</title>
 <style>{CSS}</style>
 </head>
 <body>
-<header><h1>Lakehouse FinOps</h1>
-<p class="meta">{env} · updated {html.escape(_local(cfg, now_utc))} Bangkok time{who}</p></header>
+<header><h1>GCP Lakehouse FinOps</h1>
+<p class="meta">{env} · GCP ({html.escape(cfg.gcp.project or 'none')}) · updated {html.escape(_local(cfg, now_utc))} Bangkok time{who}</p></header>
 <main>{main}</main>
-<footer>Read-only view of the auditor's history DB. Remediation SQL is in the LINE report.</footer>
+<footer>Read-only view of the auditor's history DB. Remediation commands are in the LINE report.</footer>
 </body>
 </html>
 """

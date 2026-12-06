@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hermes cron entrypoint (spec §6): preflight → collect → evaluate/persist → triage report on stdout.
+# Hermes cron entrypoint: preflight → GCP collect → evaluate/persist → triage report on stdout.
 # Hermes (--no-agent) delivers stdout to LINE verbatim; a non-zero exit becomes a failure alert.
 # Usage: scripts/run_audit.sh [--dry-run]    (--dry-run persists to /tmp/finops/dry-run.db instead)
 set -euo pipefail
@@ -24,23 +24,26 @@ chmod 700 "$RUN_DIR"
 trap 'rm -rf "$RUN_DIR"' EXIT
 
 python3 -m finops targets >"$RUN_DIR/targets.tsv"
-gcp_ok=""
-while IFS=$'\t' read -r kind a b c; do
-  case "$kind" in
-  databricks)
-    "$SCRIPTS/preflight.sh" databricks "$a" || continue
-    "$SCRIPTS/audit_compute.sh" databricks "$a" || note warn "databricks:$a" "compute collector crashed"
-    "$SCRIPTS/audit_storage.sh" "$a" "$b" "$c" || note warn "databricks:$a" "storage collector crashed"
-    ;;
-  dataproc)
-    if [ -z "$gcp_ok" ]; then
-      if "$SCRIPTS/preflight.sh" gcloud; then gcp_ok=yes; else gcp_ok=no; fi
-    fi
-    if [ "$gcp_ok" = yes ]; then
-      "$SCRIPTS/audit_compute.sh" dataproc "$a" "$b" || note warn "dataproc:$a/$b" "compute collector crashed"
-    fi
-    ;;
-  esac
-done <"$RUN_DIR/targets.tsv"
+if "$SCRIPTS/preflight.sh" gcloud; then
+  while IFS=$'\t' read -r kind a b c; do
+    case "$kind" in
+    dataproc_clusters)
+      "$SCRIPTS/audit_compute.sh" dataproc_clusters "$a" "$b" || note warn "dataproc:$a/$b" "cluster collector crashed"
+      ;;
+    dataproc_batches)
+      "$SCRIPTS/audit_compute.sh" dataproc_batches "$a" "$b" || note warn "dataproc-serverless:$a/$b" "batch collector crashed"
+      ;;
+    gce)
+      "$SCRIPTS/audit_compute.sh" gce "$a" || note warn "gce:$a" "compute collector crashed"
+      ;;
+    bigquery)
+      "$SCRIPTS/audit_storage.sh" bigquery "$a" "$b" || note warn "bigquery:$a" "storage collector crashed"
+      ;;
+    gcs)
+      "$SCRIPTS/audit_storage.sh" gcs "$a" || note warn "gcs:$a" "bucket collector crashed"
+      ;;
+    esac
+  done <"$RUN_DIR/targets.tsv"
+fi
 
 python3 -m finops run --run-dir "$RUN_DIR" --db "$DB_PATH" --started-at "$STARTED"

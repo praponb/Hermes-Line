@@ -1,4 +1,4 @@
-"""Feed made-up collector output through the FinOps pipeline into a separate demo DB.
+"""Feed made-up GCP collector output through the FinOps pipeline into a separate demo DB.
 
 For every weekday 08:00 Bangkok run from 1 Oct 2026 up to now, writes the JSON files the shell
 collectors would produce (OUT/runs/<run_id>/compute_*.json, storage_*.json), then evaluates them
@@ -23,12 +23,12 @@ sys.path.insert(0, str(ROOT))
 
 from finops import config as config_mod  # noqa: E402
 from finops import db, report, rules, trends  # noqa: E402
-from finops.__main__ import RunRecord, load_run_dir, load_warehouses  # noqa: E402
+from finops.__main__ import RunRecord, load_run_dir  # noqa: E402
 from finops.config import Config  # noqa: E402
 
 ENVIRONMENT = "Demo-Lakehouse"
 FIRST_DAY = datetime(2026, 10, 1)
-GB, MB = rules.GB, rules.MB
+GB = rules.GB
 
 
 def ms(dt: datetime) -> int:
@@ -65,125 +65,174 @@ def run_times(cfg: Config, now: datetime) -> list[datetime]:
 # ------------------------------------------------------------- compute (Module A)
 
 
-def databricks_clusters(i: int, last: bool, t: datetime, rng: random.Random) -> list[dict]:
-    def cluster(cid, name, source, autoterm, workers, node, cores, running, start=None, activity=None):
-        return {
-            "platform": "databricks", "profile": "lakehouse-audit", "cluster_id": cid, "cluster_name": name,
-            "state": "RUNNING" if running else "TERMINATED", "cluster_source": source,
-            "autotermination_minutes": autoterm, "num_workers": workers, "autoscale_min": None,
-            "autoscale_max": None, "node_type_id": node, "driver_node_type_id": node, "driver_cores": cores,
-            "start_time": ms(start or t - timedelta(days=20)), "last_restarted_time": ms(start) if start else None,
-            "last_activity_time": ms(activity) if activity else None,
-        }
-
-    # Interactive cluster with auto-termination off: often left running overnight after an afternoon session.
-    adhoc_up = last or rng.random() < 0.6
-    start = t - timedelta(hours=15 if last else rng.uniform(11, 16))
-    activity = start + timedelta(hours=1 if last else rng.uniform(0.5, 2.5))
-    # Single-node dev box on a 16-vCPU driver, sometimes started before office hours.
-    ml_up = rng.random() < 0.4
-    ml_start = t - timedelta(hours=rng.uniform(1.2, 3))
+def dataproc_clusters(i: int, last: bool, t: datetime, rng: random.Random) -> list[dict]:
+    up = last or rng.random() < 0.55
+    if not up:
+        return []
+    started = t - timedelta(hours=16 if last else rng.uniform(10, 18))
     return [
-        cluster("1015-031200-adhoc01", "adhoc-analytics", "UI", 0, 2, "n2-highmem-16", 16, adhoc_up,
-                start if adhoc_up else None, activity if adhoc_up else None),
-        cluster("1002-101500-mldev02", "ml-dev-single-node", "UI", 120, 0, "n2-standard-16", 16, ml_up,
-                ml_start if ml_up else None, t - timedelta(minutes=10) if ml_up else None),
-        cluster("1020-190000-etl0003", "job-etl-nightly", "JOB", 0, 4, "n2-standard-4", 4, False),
-        cluster("0930-020000-bisrv04", "bi-serving", "UI", 30, 1, "n2-standard-4", 4, True,
-                t - timedelta(minutes=30), t - timedelta(minutes=5)),
+        {
+            "platform": "dataproc",
+            "project": "moukda-lakehouse",
+            "region": "asia-southeast1",
+            "cluster_id": "5b1f0c2e-demo-4c1a-9d1e-spark0adhoc",
+            "cluster_name": "spark-adhoc-sg",
+            "state": "RUNNING",
+            "state_start_time": iso(started),
+            "num_workers": 4,
+            "master_machine_type": "n2-highmem-16",
+            "worker_machine_type": "n2-highmem-16",
+            "idle_delete_ttl": None,
+        }
     ]
 
 
-def dataproc_clusters(i: int, created: datetime | None) -> list[dict]:
-    # A Spark cluster someone created without an idle-delete TTL; deleted after a week of runs.
-    if created is None or not 4 <= i <= 10:
-        return []
-    return [{
-        "platform": "dataproc", "project": "moukda-lakehouse", "region": "asia-southeast1",
-        "cluster_id": "5b1f0c2e-demo-4c1a-9d1e-spark0adhoc", "cluster_name": "spark-adhoc-sg", "state": "RUNNING",
-        "state_start_time": iso(created), "num_workers": 2, "master_machine_type": "n2-standard-4",
-        "worker_machine_type": "n2-standard-4", "idle_delete_ttl": None,
-    }]
+def dataproc_batches(i: int, last: bool, t: datetime, rng: random.Random) -> list[dict]:
+    day_tag = f"{t:%Y%m%d}"
+    failed = last or (i % 5 == 3)
+    batches = [
+        {
+            "platform": "dataproc-serverless",
+            "project": "moukda-lakehouse",
+            "region": "asia-southeast1",
+            "cluster_id": f"lakehouse-bronze-{day_tag}",
+            "cluster_name": f"lakehouse-bronze-{day_tag}",
+            "state": "SUCCEEDED",
+            "create_time": iso(t - timedelta(hours=3)),
+            "state_time": iso(t - timedelta(hours=2, minutes=55)),
+            "milli_dcu_seconds": 740_000,
+            "shuffle_gb_seconds": 75_000,
+        },
+        {
+            "platform": "dataproc-serverless",
+            "project": "moukda-lakehouse",
+            "region": "asia-southeast1",
+            "cluster_id": f"lakehouse-silver-{day_tag}",
+            "cluster_name": f"lakehouse-silver-{day_tag}",
+            "state": "FAILED" if failed else "SUCCEEDED",
+            "create_time": iso(t - timedelta(hours=2, minutes=40)),
+            "state_time": iso(t - timedelta(hours=2, minutes=10)),
+            "milli_dcu_seconds": 45_000_000 if failed else 750_000,
+            "shuffle_gb_seconds": 90_000,
+        },
+    ]
+    return batches
+
+
+def gce_instances(last: bool, t: datetime, rng: random.Random) -> list[dict]:
+    dev_up = last or rng.random() < 0.35
+    return [
+        {
+            "platform": "gce",
+            "project": "moukda-lakehouse",
+            "zone": "asia-southeast1-a",
+            "cluster_id": "1000001",
+            "cluster_name": "ml-dev-workbench",
+            "state": "RUNNING" if dev_up else "TERMINATED",
+            "machine_type": "n2-standard-16",
+            "last_start_timestamp": iso(t - timedelta(hours=14)),
+            "creation_timestamp": iso(t - timedelta(days=30)),
+        }
+    ]
 
 
 # ------------------------------------------------------------- storage (Module B)
 
 
-def commit(version, ts, op, removed_bytes=0, removed_files=0, added_files=0):
-    metrics = {"numAddedFiles": str(added_files)}
-    if removed_bytes or removed_files:
-        metrics |= {"numRemovedBytes": str(int(removed_bytes)), "numRemovedFiles": str(removed_files)}
-    return {"version": version, "timestamp": iso(ts), "operation": op, "operationMetrics": json.dumps(metrics)}
-
-
-def orders_history(until: datetime) -> list[dict]:
-    """silver.orders: a nightly MERGE rewrites ~1 GB; VACUUM runs only now and then."""
-    rng, out, v = random.Random(11), [], 0
-    day = datetime(2026, 9, 1, 2, 0, tzinfo=timezone.utc)
-    vacuums = {datetime(2026, 9, 20).date(), datetime(2026, 10, 8).date()}
-    end = max(until.astimezone(timezone.utc), datetime(2026, 10, 31, 2, 0, tzinfo=timezone.utc))
-    while day <= end:
-        out.append(commit(v, day, "MERGE", rng.uniform(0.6, 1.4) * GB, rng.randint(20, 45), rng.randint(20, 45)))
-        v += 1
-        if day.date() in vacuums:
-            out.append(commit(v, day + timedelta(hours=1), "VACUUM END"))
-            v += 1
-        day += timedelta(days=1)
-    return out
-
-
-def tables(i: int, t: datetime, optimize_at: datetime, orders_hist: list[dict]) -> list[dict]:
-    def table(name, files, size, history, retention="interval 7 days"):
-        return {
-            "table": name,
-            "detail": {"numFiles": files, "sizeInBytes": int(size),
-                       "properties": {"delta.deletedFileRetentionDuration": retention},
-                       "partitionColumns": [], "clusteringColumns": []},
-            "history": [h for h in history if h["timestamp"] <= iso(t)][-500:],
-        }
-
-    # bronze.events_raw: streaming appends pile up small files until an OPTIMIZE on the 9th run,
-    # whose removed files then wait for a VACUUM.
-    events_size = 12 * GB + 0.4 * GB * i
-    events_files = 1400 + 160 * i if i < 8 else 260 + 150 * (i - 8)
-    events_hist = [commit(n, optimize_at - timedelta(days=30 - n), "STREAMING UPDATE", added_files=160)
-                   for n in range(30)]
-    events_hist.append(commit(30, optimize_at, "OPTIMIZE", 14.8 * GB, 2520, 240))
-    # bronze.clickstream: tiny files that cross the 2,000-file alert line late in the month.
-    clicks_files = 900 + 90 * i
+def bigquery_tables(t: datetime) -> list[dict]:
     return [
-        table("lakehouse.bronze.events_raw", events_files, events_size, events_hist),
-        table("lakehouse.bronze.clickstream", clicks_files, clicks_files * 0.9 * MB, []),
-        table("lakehouse.silver.orders", 180, 45 * GB, orders_hist),
-        table("lakehouse.gold.daily_kpis", 40, 3 * GB, [commit(0, t - timedelta(days=40), "WRITE", added_files=40)]),
+        {
+            "platform": "bigquery",
+            "resource_type": "table",
+            "project": "moukda-lakehouse",
+            "dataset": "bronze_revenue",
+            "table": "moukda-lakehouse.bronze_revenue.stripe_events",
+            "table_type": "TABLE",
+            "location": "asia-southeast1",
+            "num_bytes": int(2.4 * GB),
+            "num_long_term_bytes": 0,
+            "num_rows": 1_850_000,
+            "last_modified_ms": ms(t - timedelta(hours=2)),
+            "partition_field": "_ingested_at",
+            "partition_type": "DAY",
+            "clustering_fields": ["file_date", "_source_file"],
+        },
+        {
+            "platform": "bigquery",
+            "resource_type": "table",
+            "project": "moukda-lakehouse",
+            "dataset": "silver_revenue",
+            "table": "moukda-lakehouse.silver_revenue.stripe_transactions",
+            "table_type": "TABLE",
+            "location": "asia-southeast1",
+            "num_bytes": int(14.5 * GB),
+            "num_long_term_bytes": 0,
+            "num_rows": 9_400_000,
+            "last_modified_ms": ms(t - timedelta(hours=2)),
+            "partition_field": None,
+            "partition_type": None,
+            "clustering_fields": [],
+        },
+        {
+            "platform": "bigquery",
+            "resource_type": "table",
+            "project": "moukda-lakehouse",
+            "dataset": "gold_revenue",
+            "table": "moukda-lakehouse.gold_revenue.legacy_snapshot",
+            "table_type": "TABLE",
+            "location": "asia-southeast1",
+            "num_bytes": int(3.2 * GB),
+            "num_long_term_bytes": int(3.2 * GB),
+            "num_rows": 420_000,
+            "last_modified_ms": ms(t - timedelta(days=120)),
+            "partition_field": "revenue_date",
+            "partition_type": "DAY",
+            "clustering_fields": ["currency"],
+        },
+    ]
+
+
+def gcs_buckets() -> list[dict]:
+    return [
+        {
+            "platform": "gcs",
+            "resource_type": "bucket",
+            "project": "moukda-lakehouse",
+            "bucket_name": "moukda-lakehouse-openclaw-data",
+            "table": "gs://moukda-lakehouse-openclaw-data",
+            "location": "ASIA-SOUTHEAST1",
+            "storage_class": "STANDARD",
+            "versioning_enabled": False,
+            "lifecycle_rules": 2,
+            "soft_delete_seconds": 604800,
+        },
+        {
+            "platform": "gcs",
+            "resource_type": "bucket",
+            "project": "moukda-lakehouse",
+            "bucket_name": "dataproc-staging-demo",
+            "table": "gs://dataproc-staging-demo",
+            "location": "ASIA-SOUTHEAST1",
+            "storage_class": "STANDARD",
+            "versioning_enabled": False,
+            "lifecycle_rules": 0,
+            "soft_delete_seconds": 0,
+        },
     ]
 
 
 # ------------------------------------------------------------- pipeline
 
 
-def write_inputs(
-    run_dir: Path, i: int, last: bool, t: datetime, times: list[datetime], rng: random.Random, orders_hist: list[dict]
-) -> None:
+def write_inputs(run_dir: Path, i: int, last: bool, t: datetime, rng: random.Random) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
-    created = times[4] - timedelta(hours=3) if len(times) > 4 else None
     files = {
-        "compute_databricks_lakehouse-audit.json": databricks_clusters(i, last, t, rng),
-        "compute_dataproc_asia-southeast1.json": dataproc_clusters(i, created),
-        "compute_dataproc_asia-southeast3.json": [],
-        "warehouses_databricks_lakehouse-audit.json": [{
-            "platform": "databricks-sql",
-            "profile": "lakehouse-audit",
-            "warehouse_id": "1525087559b13da2",
-            "warehouse_name": "Serverless Starter Warehouse",
-            "state": "STOPPED",
-            "cluster_size": "Small",
-            "warehouse_type": "SERVERLESS",
-            "auto_stop_mins": 10,
-            "min_num_clusters": 1,
-            "max_num_clusters": 1,
-        }],
-        "storage_lakehouse-audit.json": tables(i, t, times[min(8, len(times) - 1)], orders_hist),
+        "compute_dataproc_clusters_asia-southeast1.json": dataproc_clusters(i, last, t, rng),
+        "compute_dataproc_clusters_asia-southeast3.json": [],
+        "compute_dataproc_batches_asia-southeast1.json": dataproc_batches(i, last, t, rng),
+        "compute_gce_moukda-lakehouse.json": gce_instances(last, t, rng),
+        "storage_bigquery_moukda-lakehouse.json": bigquery_tables(t),
+        "storage_gcs_moukda-lakehouse.json": gcs_buckets(),
     }
     for name, records in files.items():
         (run_dir / name).write_text(json.dumps(records, indent=2))
@@ -192,15 +241,15 @@ def write_inputs(
 def feed(conn, cfg: Config, run_dir: Path, now: datetime, duration: float) -> report.ReportInput:
     """`finops run` (finops/__main__.py cmd_run) with an explicit clock."""
     compute_records, storage_records, notes, _ = load_run_dir(run_dir)
-    warehouse_records = load_warehouses(run_dir)
     compute_flags: list[rules.ComputeFlag] = []
     compute_inv: list[rules.ComputeInventory] = []
     for r in compute_records:
         flag = rules.evaluate_compute(r, now, cfg)
         if flag:
             compute_flags.append(flag)
-        compute_inv.append(rules.summarize_compute(r, flag))
-    compute_inv.extend(rules.summarize_warehouse(w) for w in warehouse_records)
+        inv = rules.summarize_compute(r, flag, now, cfg)
+        if inv is not None:
+            compute_inv.append(inv)
     storage_flags: list[rules.StorageFlag] = []
     table_inv: list[rules.TableInventory] = []
     for r in storage_records:
@@ -231,7 +280,7 @@ def feed(conn, cfg: Config, run_dir: Path, now: datetime, duration: float) -> re
     return report.ReportInput(
         environment=cfg.environment_name, host="demo", run_id=run_id,
         run_time_local=f"{now_local:%a %d %b %H:%M} {cfg.timezone.split('/')[-1]} time",
-        clusters_checked=len(compute_records), tables_checked=len(storage_records),
+        clusters_checked=len(compute_inv), tables_checked=len(table_inv),
         compute=compute_flags, storage=storage_flags, trend=trend, notes=notes,
     )
 
@@ -243,14 +292,13 @@ def build(out: Path, now: datetime) -> report.ReportInput:
     db_path = out / "demo.db"
     db_path.unlink(missing_ok=True)
     times = run_times(cfg, now)
-    orders_hist = orders_history(now)
     rng = random.Random(42)
     conn = db.connect(db_path)
     try:
         for i, t in enumerate(times):
             run_dir = out / "runs" / f"run_{t.astimezone(cfg.tz):%Y%m%d_%H%M}_demo"
-            write_inputs(run_dir, i, i == len(times) - 1, t, times, rng, orders_hist)
-            latest = feed(conn, cfg, run_dir, t, round(rng.uniform(28, 55), 1))
+            write_inputs(run_dir, i, i == len(times) - 1, t, rng)
+            latest = feed(conn, cfg, run_dir, t, round(rng.uniform(12, 28), 1))
         for row in conn.execute(
             "SELECT run_id, total_compute_flagged, total_storage_flagged_gb, estimated_daily_waste_usd"
             " FROM audit_runs ORDER BY timestamp"

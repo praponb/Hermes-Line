@@ -13,9 +13,11 @@ def _seed(path, now):
     conn = db.connect(path)
     db.save_run(conn, run("r_old", now - timedelta(days=40), 999), [], [])
     db.save_run(conn, run("r1", now - timedelta(days=2), 20.0), [], [])
-    cf = rules.ComputeFlag("databricks", "c1", "<script>x</script>", "RUNNING", [rules.NO_AUTO_TERM, rules.IDLE_TIMEOUT],
+    cf = rules.ComputeFlag("dataproc", "c1", "<script>x</script>", "RUNNING",
+                           [rules.DATAPROC_NO_IDLE_TTL, rules.IDLE_TIMEOUT],
                            True, 2.7, 5, 5, False, 0, 4, False, 64.8)
-    sf = rules.StorageFlag("lakehouse.silver.events", 3000, 30, 10.0, 1, 1.0, "BOTH", True, ["OPTIMIZE t;"])
+    sf = rules.StorageFlag("moukda-lakehouse.silver_revenue.events", 100000, 30.0, 0.0, 120, 30.0,
+                           "PARTITION+ARCHIVE", True, ["-- partition"], resource_kind="bigquery")
     db.save_run(conn, run("r2", now - timedelta(hours=1), 150.0), [cf], [sf])
     conn.close()
 
@@ -26,7 +28,7 @@ def test_load_latest_run_and_window(cfg, now, tmp_path):
     d = web.load(db.connect_readonly(path), cfg, now)
     assert [r.run_id for r in d.runs] == ["r1", "r2"]
     assert len(d.compute) == 1 and d.compute[0].violations.count(",") == 1
-    assert d.storage[0].recommended_action == "BOTH"
+    assert d.storage[0].recommended_action == "PARTITION+ARCHIVE"
     assert d.trend.baseline_usd == 20.0 and d.trend.over_budget
 
 
@@ -72,7 +74,7 @@ def test_http_routes(cfg, tmp_path):
     try:
         with urllib.request.urlopen(base + "/") as r:
             assert r.status == 200 and "no-store" in r.headers["Cache-Control"]
-            assert "Lakehouse FinOps" in r.read().decode()
+            assert "GCP Lakehouse FinOps" in r.read().decode()
         with urllib.request.urlopen(base + "/healthz") as r:
             assert r.read() == b"ok\n"
         with pytest.raises(urllib.error.HTTPError) as e:
@@ -83,30 +85,35 @@ def test_http_routes(cfg, tmp_path):
         server.server_close()
 
 
-def test_healthy_inventory_renders_on_all_clear_run(cfg, now, tmp_path):
+def test_gcp_inventory_renders_bigquery_gcs_and_batches(cfg, now, tmp_path):
     path = tmp_path / "inv.db"
     conn = db.connect(path)
     comp_inv = [
         rules.ComputeInventory(
-            "databricks-sql", "warehouse", "wh1", "Serverless Starter Warehouse",
-            "STOPPED", "Small · Serverless", 10, "HEALTHY", [],
+            "dataproc-serverless", "batch", "b1", "lakehouse-gold-20261205",
+            "SUCCEEDED", "0.20 DCU-h (~$0.02)", 2, "HEALTHY", [],
         ),
     ]
     tbl_inv = [
-        rules.TableInventory("lakehouse.bronze.stripe_events", 3, 0.00012, 0.04, 0, 0.0, "HEALTHY", "2026-10-13 05:00:00"),
-        rules.TableInventory("lakehouse.gold.daily_revenue", 1, 0.00001, 0.01, 0, 0.0, "HEALTHY", None),
+        rules.TableInventory(
+            "moukda-lakehouse.bronze_revenue.stripe_events", 639, 0.00014, 0.0, 0, 0.0,
+            "HEALTHY", "2026-10-13 05:00:00", resource_kind="bigquery", details="DAY(_ingested_at)",
+        ),
+        rules.TableInventory(
+            "gs://dataproc-staging", 0, 0.0, 0.0, 0, 0.0,
+            "LIFECYCLE", None, resource_kind="gcs", details="ASIA-SOUTHEAST1 · STANDARD · soft-delete 0d",
+        ),
     ]
     db.save_run(conn, run("r_ok", now, 0.0), [], [], comp_inv, tbl_inv)
     conn.close()
     text = web.page(cfg, path, None, now)
-    assert "All Clear" in text
-    assert "Delta tables · 2 checked" in text
-    assert "lakehouse.bronze.stripe_events" in text
-    assert "Compute &amp; SQL warehouses · 1 checked" in text
-    assert "Serverless Starter Warehouse" in text
-    assert "10 min" in text
-    assert "0 clusters · 1 warehouse checked" in text
-    assert "0 of 2 tables" in text
+    assert "BigQuery tables · 1 checked" in text
+    assert "Cloud Storage buckets · 1 checked" in text
+    assert "GCP Compute &amp; Serverless Spark · 1 checked" in text
+    assert "lakehouse-gold-20261205" in text
+    assert "gs://dataproc-staging" in text
+    assert "1 BQ table · 1 GCS bucket checked" in text
+    assert "1 Spark batch checked" in text
 
 
 def test_legacy_db_without_inventory_tables_still_loads(cfg, now, tmp_path):
