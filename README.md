@@ -38,7 +38,7 @@ Open follow-ups are tracked in [PENDING.md](PENDING.md).
 
 | What | URL | Notes |
 | --- | --- | --- |
-| FinOps dashboard | <https://finops.praponb.com> | Cloudflare Access login; demo data for now |
+| FinOps dashboard | <https://finops.praponb.com> | Cloudflare Access login |
 | Hermes dashboard | <http://localhost:9119> | Through an SSH tunnel |
 | Code on GitHub | <https://github.com/praponb/Hermes-Line> | Private |
 | Databricks | <https://8259554454724321.1.gcp.databricks.com> | Workspace |
@@ -47,11 +47,8 @@ Open follow-ups are tracked in [PENDING.md](PENDING.md).
 - **FinOps dashboard:** charts and tables from the audit history (last 30
   days, Bangkok time). Cloudflare Access app `finops` (policy "Owner only")
   lets only prapon@gmail.com in, with a one-time code or another login
-  method set up in Zero Trust. **Since 2026-10-22 it temporarily shows the
-  demo dashboard** (made-up data, environment `Demo-Lakehouse`); see
-  [Demo dashboard](#demo-dashboard). Real runs are still in the LINE reports
-  and on the real dashboard through an SSH tunnel:
-  `ssh -L 8650:localhost:8650 prapon@192.168.1.49`, then
+  method set up in Zero Trust. It is also reachable directly over an SSH
+  tunnel: `ssh -L 8650:localhost:8650 prapon@192.168.1.49`, then
   <http://localhost:8650>.
 - **Hermes dashboard:** it listens on the server only (`127.0.0.1:9119`)
   because it stores API keys. Open the tunnel first and keep it open:
@@ -249,8 +246,7 @@ Hermes and the auditor run together in one container on `192.168.1.49`
 - `finops-web`: FinOps dashboard on `127.0.0.1:8650`, with only
   `~/.hermes/audit` mounted, read-only
 - `finops-tunnel`: tunnel `hermes-finops`, `finops.praponb.com` →
-  `localhost:8650` (`deploy/finops-tunnel.yml`; temporarily `localhost:8651`,
-  the [demo dashboard](#demo-dashboard)). Cloudflare Access app
+  `localhost:8650` (`deploy/finops-tunnel.yml`). Cloudflare Access app
   `finops` allows only prapon@gmail.com, and cloudflared rejects requests
   without a valid Access token for that app.
 
@@ -331,9 +327,8 @@ docker compose exec -T -u hermes -e HOME=/opt/data gateway \
 
 ### Demo dashboard
 
-Since 2026-10-22, `finops.praponb.com` shows a demo dashboard with made-up
-data (environment `Demo-Lakehouse`, weekday 08:00 runs from 1 Oct). It is
-separate from production:
+An optional demo dashboard with made-up data (environment `Demo-Lakehouse`,
+weekday 08:00 runs from 1 Oct) can be run separately from production:
 
 - `demo/make_demo.py OUT` writes the JSON files the collectors would produce
   for each run (`OUT/runs/`) and feeds them through the real rules, trend and
@@ -346,15 +341,14 @@ separate from production:
   unchanged.
 
 ```bash
-# Rebuild the demo data up to today (the page warns once the latest run is
-# more than 4 days old, from 26 Oct with the current data). Uses the
-# script in the image, so run docker compose build after pulling changes.
+# Build/rebuild the demo data up to today (uses the script in the image, so
+# run docker compose build after pulling changes).
 docker run --rm --user 1000:1000 -e TZ=Asia/Bangkok -w /opt/hermes-line \
   -v ~/hermes-demo:/demo --entrypoint python3 hermes-line:latest \
   demo/make_demo.py /demo
 # Locally (development)
 uv run python demo/make_demo.py
-# (Re)start the demo dashboard
+# Start the demo dashboard
 docker run -d --name hermes-finops-demo --restart unless-stopped \
   --network host --user 1000:1000 -e TZ=Asia/Bangkok -w /opt/hermes-line \
   -v ~/hermes-demo:/demo:ro --log-opt max-size=10m --log-opt max-file=3 \
@@ -362,9 +356,10 @@ docker run -d --name hermes-finops-demo --restart unless-stopped \
   web --host 127.0.0.1 --port 8651 --db /demo/demo.db
 ```
 
-To switch `finops.praponb.com` back to the real dashboard, set the service in
-`deploy/finops-tunnel.yml` to `http://127.0.0.1:8650`, merge and deploy, run
-`docker compose restart finops-tunnel`, then remove the demo with
+To publish the demo on `finops.praponb.com`, point `deploy/finops-tunnel.yml`
+at `http://127.0.0.1:8651` and restart `finops-tunnel`. To switch back to the
+real dashboard, set it back to `http://127.0.0.1:8650`, restart
+`finops-tunnel`, and clean up with
 `docker rm -f hermes-finops-demo && rm -rf ~/hermes-demo`.
 
 ### Backups
@@ -420,8 +415,9 @@ hermes gateway install
 hermes cron resume 27f143f1b1ae
 ```
 
-The Mac keeps its `~/.hermes` and `~/hermes-backup-migrate-20261013.zip`
-from the cutover.
+The Mac's migration backup (`~/hermes-backup-migrate-20261013.zip`) was
+deleted on 2026-12-06; restore from a server backup in `~/hermes-backups` if
+ever migrating back.
 
 ## Project layout
 

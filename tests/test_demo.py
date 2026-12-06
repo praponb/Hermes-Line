@@ -21,3 +21,9 @@ def test_demo_builds_runs_with_findings(tmp_path):
     assert d.compute and d.storage
     assert latest.trend.over_budget and latest.trend.runaway
     assert sum(r.waste_usd > cfg.thresholds.daily_waste_alert_usd for r in d.runs) == 6
+
+
+def test_demo_orders_history_extends_past_november():
+    dec = datetime(2026, 12, 6, 2, 0, tzinfo=timezone.utc)
+    hist = make_demo.orders_history(dec)
+    assert hist[-1]["timestamp"].startswith("2026-12-06")

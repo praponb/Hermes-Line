@@ -116,12 +116,13 @@ def commit(version, ts, op, removed_bytes=0, removed_files=0, added_files=0):
     return {"version": version, "timestamp": iso(ts), "operation": op, "operationMetrics": json.dumps(metrics)}
 
 
-def orders_history() -> list[dict]:
+def orders_history(until: datetime) -> list[dict]:
     """silver.orders: a nightly MERGE rewrites ~1 GB; VACUUM runs only now and then."""
     rng, out, v = random.Random(11), [], 0
     day = datetime(2026, 9, 1, 2, 0, tzinfo=timezone.utc)
     vacuums = {datetime(2026, 9, 20).date(), datetime(2026, 10, 8).date()}
-    while day < datetime(2026, 11, 1, tzinfo=timezone.utc):
+    end = max(until.astimezone(timezone.utc), datetime(2026, 10, 31, 2, 0, tzinfo=timezone.utc))
+    while day <= end:
         out.append(commit(v, day, "MERGE", rng.uniform(0.6, 1.4) * GB, rng.randint(20, 45), rng.randint(20, 45)))
         v += 1
         if day.date() in vacuums:
@@ -131,10 +132,7 @@ def orders_history() -> list[dict]:
     return out
 
 
-ORDERS_HISTORY = orders_history()
-
-
-def tables(i: int, t: datetime, optimize_at: datetime) -> list[dict]:
+def tables(i: int, t: datetime, optimize_at: datetime, orders_hist: list[dict]) -> list[dict]:
     def table(name, files, size, history, retention="interval 7 days"):
         return {
             "table": name,
@@ -156,7 +154,7 @@ def tables(i: int, t: datetime, optimize_at: datetime) -> list[dict]:
     return [
         table("lakehouse.bronze.events_raw", events_files, events_size, events_hist),
         table("lakehouse.bronze.clickstream", clicks_files, clicks_files * 0.9 * MB, []),
-        table("lakehouse.silver.orders", 180, 45 * GB, ORDERS_HISTORY),
+        table("lakehouse.silver.orders", 180, 45 * GB, orders_hist),
         table("lakehouse.gold.daily_kpis", 40, 3 * GB, [commit(0, t - timedelta(days=40), "WRITE", added_files=40)]),
     ]
 
@@ -164,14 +162,16 @@ def tables(i: int, t: datetime, optimize_at: datetime) -> list[dict]:
 # ------------------------------------------------------------- pipeline
 
 
-def write_inputs(run_dir: Path, i: int, last: bool, t: datetime, times: list[datetime], rng: random.Random) -> None:
+def write_inputs(
+    run_dir: Path, i: int, last: bool, t: datetime, times: list[datetime], rng: random.Random, orders_hist: list[dict]
+) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     created = times[4] - timedelta(hours=3) if len(times) > 4 else None
     files = {
         "compute_databricks_lakehouse-audit.json": databricks_clusters(i, last, t, rng),
         "compute_dataproc_asia-southeast1.json": dataproc_clusters(i, created),
         "compute_dataproc_asia-southeast3.json": [],
-        "storage_lakehouse-audit.json": tables(i, t, times[min(8, len(times) - 1)]),
+        "storage_lakehouse-audit.json": tables(i, t, times[min(8, len(times) - 1)], orders_hist),
     }
     for name, records in files.items():
         (run_dir / name).write_text(json.dumps(records, indent=2))
@@ -215,12 +215,13 @@ def build(out: Path, now: datetime) -> report.ReportInput:
     db_path = out / "demo.db"
     db_path.unlink(missing_ok=True)
     times = run_times(cfg, now)
+    orders_hist = orders_history(now)
     rng = random.Random(42)
     conn = db.connect(db_path)
     try:
         for i, t in enumerate(times):
             run_dir = out / "runs" / f"run_{t.astimezone(cfg.tz):%Y%m%d_%H%M}_demo"
-            write_inputs(run_dir, i, i == len(times) - 1, t, times, rng)
+            write_inputs(run_dir, i, i == len(times) - 1, t, times, rng, orders_hist)
             latest = feed(conn, cfg, run_dir, t, round(rng.uniform(28, 55), 1))
         for row in conn.execute(
             "SELECT run_id, total_compute_flagged, total_storage_flagged_gb, estimated_daily_waste_usd"
