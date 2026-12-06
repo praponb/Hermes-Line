@@ -81,3 +81,42 @@ def test_http_routes(cfg, tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_healthy_inventory_renders_on_all_clear_run(cfg, now, tmp_path):
+    path = tmp_path / "inv.db"
+    conn = db.connect(path)
+    comp_inv = [
+        rules.ComputeInventory(
+            "databricks-sql", "warehouse", "wh1", "Serverless Starter Warehouse",
+            "STOPPED", "Small · Serverless", 10, "HEALTHY", [],
+        ),
+    ]
+    tbl_inv = [
+        rules.TableInventory("lakehouse.bronze.stripe_events", 3, 0.00012, 0.04, 0, 0.0, "HEALTHY", "2026-10-13 05:00:00"),
+        rules.TableInventory("lakehouse.gold.daily_revenue", 1, 0.00001, 0.01, 0, 0.0, "HEALTHY", None),
+    ]
+    db.save_run(conn, run("r_ok", now, 0.0), [], [], comp_inv, tbl_inv)
+    conn.close()
+    text = web.page(cfg, path, None, now)
+    assert "All Clear" in text
+    assert "Delta tables · 2 checked" in text
+    assert "lakehouse.bronze.stripe_events" in text
+    assert "Compute &amp; SQL warehouses · 1 checked" in text
+    assert "Serverless Starter Warehouse" in text
+    assert "10 min" in text
+    assert "0 clusters · 1 warehouse checked" in text
+    assert "0 of 2 tables" in text
+
+
+def test_legacy_db_without_inventory_tables_still_loads(cfg, now, tmp_path):
+    path = tmp_path / "legacy.db"
+    conn = db.connect(path)
+    db.save_run(conn, run("r1", now, 0.0), [], [])
+    conn.execute("DROP TABLE compute_inventory")
+    conn.execute("DROP TABLE table_inventory")
+    conn.commit()
+    conn.close()
+    d = web.load(db.connect_readonly(path), cfg, now)
+    assert len(d.runs) == 1
+    assert d.compute_inventory == [] and d.table_inventory == []

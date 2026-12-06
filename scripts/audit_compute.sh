@@ -39,6 +39,23 @@ databricks)
         last_activity_time
       }]' "$raw" >"$RUN_DIR/compute_databricks_$profile.json"
   log "$target: $(jq length "$RUN_DIR/compute_databricks_$profile.json") clusters"
+  # SQL warehouses (inventory + auto-stop visibility; non-fatal if permission is absent).
+  wh_raw="$RUN_DIR/warehouses_$profile.raw.json"
+  if with_timeout "$CLI_TIMEOUT" databricks warehouses list -p "$profile" -o json >"$wh_raw" 2>/dev/null; then
+    jq --arg p "$profile" '[.[] | {
+        platform: "databricks-sql",
+        profile: $p,
+        warehouse_id: .id,
+        warehouse_name: .name,
+        state: (.state // "UNKNOWN"),
+        cluster_size: (.cluster_size // ""),
+        warehouse_type: (.warehouse_type // (if .enable_serverless_compute then "SERVERLESS" else "CLASSIC" end)),
+        auto_stop_mins: (.auto_stop_mins // 0),
+        min_num_clusters: (.min_num_clusters // 1),
+        max_num_clusters: (.max_num_clusters // 1)
+      }]' "$wh_raw" >"$RUN_DIR/warehouses_databricks_$profile.json"
+    log "$target: $(jq length "$RUN_DIR/warehouses_databricks_$profile.json") SQL warehouses"
+  fi
   ;;
 dataproc)
   project=$2 region=$3

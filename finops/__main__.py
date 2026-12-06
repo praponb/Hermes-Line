@@ -41,6 +41,13 @@ def make_run_id(now_local: datetime) -> str:
     return f"run_{now_local:%Y%m%d_%H%M}_{platform.machine()}"
 
 
+def load_warehouses(run_dir: Path) -> list[dict]:
+    warehouses = []
+    for path in sorted(run_dir.glob("warehouses_*.json")):
+        warehouses += json.loads(path.read_text() or "[]")
+    return warehouses
+
+
 def load_run_dir(run_dir: Path) -> tuple[list[dict], list[dict], list[report.Note], int]:
     """Read collector outputs; returns (compute records, storage records, notes, successful targets)."""
     compute, storage, ok = [], [], 0
@@ -75,6 +82,7 @@ def cmd_run(args) -> int:
     cfg = config_mod.load(args.config)
     run_dir = Path(args.run_dir)
     compute_records, storage_records, notes, ok = load_run_dir(run_dir)
+    warehouse_records = load_warehouses(run_dir)
     if ok == 0:
         print("FinOps audit failed: no target could be collected.", file=sys.stderr)
         for n in notes:
@@ -85,8 +93,23 @@ def cmd_run(args) -> int:
     now_local = now.astimezone(cfg.tz)
     run_id = args.run_id or make_run_id(now_local)
 
-    compute_flags = [f for r in compute_records if (f := rules.evaluate_compute(r, now, cfg))]
-    storage_flags = [f for r in storage_records if (f := rules.evaluate_storage(r, now, cfg))]
+    compute_flags: list[rules.ComputeFlag] = []
+    compute_inv: list[rules.ComputeInventory] = []
+    for r in compute_records:
+        flag = rules.evaluate_compute(r, now, cfg)
+        if flag:
+            compute_flags.append(flag)
+        compute_inv.append(rules.summarize_compute(r, flag))
+    compute_inv.extend(rules.summarize_warehouse(w) for w in warehouse_records)
+
+    storage_flags: list[rules.StorageFlag] = []
+    table_inv: list[rules.TableInventory] = []
+    for r in storage_records:
+        flag = rules.evaluate_storage(r, now, cfg)
+        if flag:
+            storage_flags.append(flag)
+        table_inv.append(rules.summarize_storage(r, flag, now, cfg))
+
     waste = sum(f.est_daily_waste_usd for f in compute_flags)
 
     conn = db.connect(Path(args.db).expanduser() if args.db else cfg.db_path)
@@ -106,6 +129,8 @@ def cmd_run(args) -> int:
         ),
         compute_flags,
         storage_flags,
+        compute_inv,
+        table_inv,
     )
     conn.close()
 

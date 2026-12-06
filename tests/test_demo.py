@@ -19,6 +19,8 @@ def test_demo_builds_runs_with_findings(tmp_path):
     d = web.load(db.connect_readonly(tmp_path / "demo.db"), cfg, NOW)
     assert len(d.runs) == 16  # weekdays 1–22 Oct
     assert d.compute and d.storage
+    assert len(d.table_inventory) == 4
+    assert any(c.resource_type == "warehouse" for c in d.compute_inventory)
     assert latest.trend.over_budget and latest.trend.runaway
     assert sum(r.waste_usd > cfg.thresholds.daily_waste_alert_usd for r in d.runs) == 6
 

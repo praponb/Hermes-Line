@@ -42,9 +42,42 @@ CREATE TABLE IF NOT EXISTS storage_hygiene_flags (
     FOREIGN KEY(run_id) REFERENCES audit_runs(run_id)
 );
 
+-- Checked compute resources (clusters and SQL warehouses, including healthy ones)
+CREATE TABLE IF NOT EXISTS compute_inventory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    resource_type TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    resource_name TEXT NOT NULL,
+    state TEXT NOT NULL,
+    size_label TEXT NOT NULL,
+    auto_stop_mins INTEGER,
+    status TEXT NOT NULL,
+    violations TEXT NOT NULL,
+    FOREIGN KEY(run_id) REFERENCES audit_runs(run_id)
+);
+
+-- Checked Delta tables (including healthy ones)
+CREATE TABLE IF NOT EXISTS table_inventory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    table_identifier TEXT NOT NULL,
+    file_count INTEGER NOT NULL,
+    size_gb REAL NOT NULL,
+    avg_file_size_mb REAL NOT NULL,
+    stale_snapshots_count INTEGER NOT NULL,
+    reclaimable_space_gb REAL NOT NULL,
+    status TEXT NOT NULL,
+    last_commit_utc TEXT,
+    FOREIGN KEY(run_id) REFERENCES audit_runs(run_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_audit_runs_env_ts ON audit_runs(target_environment, timestamp);
 CREATE INDEX IF NOT EXISTS idx_compute_anomalies_run ON compute_anomalies(run_id);
 CREATE INDEX IF NOT EXISTS idx_storage_flags_run ON storage_hygiene_flags(run_id);
+CREATE INDEX IF NOT EXISTS idx_compute_inventory_run ON compute_inventory(run_id);
+CREATE INDEX IF NOT EXISTS idx_table_inventory_run ON table_inventory(run_id);
 """
 
 
@@ -71,8 +104,15 @@ def unique_run_id(conn: sqlite3.Connection, run_id: str) -> str:
     return candidate
 
 
-def save_run(conn: sqlite3.Connection, run, compute_flags, storage_flags) -> None:
-    """Persist one audit run and its findings in a single transaction."""
+def save_run(
+    conn: sqlite3.Connection,
+    run,
+    compute_flags,
+    storage_flags,
+    compute_inventory=(),
+    table_inventory=(),
+) -> None:
+    """Persist one audit run, its findings, and its checked inventory in a single transaction."""
     with conn:
         conn.execute(
             "INSERT INTO audit_runs (run_id, timestamp, target_environment, total_compute_flagged,"
@@ -112,5 +152,43 @@ def save_run(conn: sqlite3.Connection, run, compute_flags, storage_flags) -> Non
                     f.reclaimable_space_gb,
                 )
                 for f in storage_flags
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO compute_inventory (run_id, platform, resource_type, resource_id, resource_name,"
+            " state, size_label, auto_stop_mins, status, violations) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    run.run_id,
+                    c.platform,
+                    c.resource_type,
+                    c.resource_id,
+                    c.resource_name,
+                    c.state,
+                    c.size_label,
+                    c.auto_stop_mins,
+                    c.status,
+                    ", ".join(c.violations),
+                )
+                for c in compute_inventory
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO table_inventory (run_id, table_identifier, file_count, size_gb, avg_file_size_mb,"
+            " stale_snapshots_count, reclaimable_space_gb, status, last_commit_utc)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    run.run_id,
+                    t.table,
+                    t.file_count,
+                    t.size_gb,
+                    t.avg_file_size_mb,
+                    t.stale_snapshots_count,
+                    t.reclaimable_space_gb,
+                    t.status,
+                    t.last_commit_utc,
+                )
+                for t in table_inventory
             ],
         )

@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 
 from finops import config as config_mod  # noqa: E402
 from finops import db, report, rules, trends  # noqa: E402
-from finops.__main__ import RunRecord, load_run_dir  # noqa: E402
+from finops.__main__ import RunRecord, load_run_dir, load_warehouses  # noqa: E402
 from finops.config import Config  # noqa: E402
 
 ENVIRONMENT = "Demo-Lakehouse"
@@ -171,6 +171,18 @@ def write_inputs(
         "compute_databricks_lakehouse-audit.json": databricks_clusters(i, last, t, rng),
         "compute_dataproc_asia-southeast1.json": dataproc_clusters(i, created),
         "compute_dataproc_asia-southeast3.json": [],
+        "warehouses_databricks_lakehouse-audit.json": [{
+            "platform": "databricks-sql",
+            "profile": "lakehouse-audit",
+            "warehouse_id": "1525087559b13da2",
+            "warehouse_name": "Serverless Starter Warehouse",
+            "state": "STOPPED",
+            "cluster_size": "Small",
+            "warehouse_type": "SERVERLESS",
+            "auto_stop_mins": 10,
+            "min_num_clusters": 1,
+            "max_num_clusters": 1,
+        }],
         "storage_lakehouse-audit.json": tables(i, t, times[min(8, len(times) - 1)], orders_hist),
     }
     for name, records in files.items():
@@ -180,8 +192,22 @@ def write_inputs(
 def feed(conn, cfg: Config, run_dir: Path, now: datetime, duration: float) -> report.ReportInput:
     """`finops run` (finops/__main__.py cmd_run) with an explicit clock."""
     compute_records, storage_records, notes, _ = load_run_dir(run_dir)
-    compute_flags = [f for r in compute_records if (f := rules.evaluate_compute(r, now, cfg))]
-    storage_flags = [f for r in storage_records if (f := rules.evaluate_storage(r, now, cfg))]
+    warehouse_records = load_warehouses(run_dir)
+    compute_flags: list[rules.ComputeFlag] = []
+    compute_inv: list[rules.ComputeInventory] = []
+    for r in compute_records:
+        flag = rules.evaluate_compute(r, now, cfg)
+        if flag:
+            compute_flags.append(flag)
+        compute_inv.append(rules.summarize_compute(r, flag))
+    compute_inv.extend(rules.summarize_warehouse(w) for w in warehouse_records)
+    storage_flags: list[rules.StorageFlag] = []
+    table_inv: list[rules.TableInventory] = []
+    for r in storage_records:
+        flag = rules.evaluate_storage(r, now, cfg)
+        if flag:
+            storage_flags.append(flag)
+        table_inv.append(rules.summarize_storage(r, flag, now, cfg))
     waste = sum(f.est_daily_waste_usd for f in compute_flags)
     run_id = db.unique_run_id(conn, run_dir.name)
     trend = trends.compute(conn, cfg, run_id, waste, now)
@@ -198,6 +224,8 @@ def feed(conn, cfg: Config, run_dir: Path, now: datetime, duration: float) -> re
         ),
         compute_flags,
         storage_flags,
+        compute_inv,
+        table_inv,
     )
     now_local = now.astimezone(cfg.tz)
     return report.ReportInput(

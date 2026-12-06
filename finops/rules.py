@@ -56,6 +56,31 @@ class StorageFlag:
     remediation: list[str] = field(default_factory=list)
 
 
+@dataclass
+class ComputeInventory:
+    platform: str
+    resource_type: str  # "cluster" | "warehouse"
+    resource_id: str
+    resource_name: str
+    state: str
+    size_label: str
+    auto_stop_mins: int | None
+    status: str  # "HEALTHY" | "FLAGGED" | "ALERT"
+    violations: list[str] = field(default_factory=list)
+
+
+@dataclass
+class TableInventory:
+    table: str
+    file_count: int
+    size_gb: float
+    avg_file_size_mb: float
+    stale_snapshots_count: int
+    reclaimable_space_gb: float
+    status: str  # "HEALTHY" | "OPTIMIZE" | "VACUUM" | "BOTH"
+    last_commit_utc: str | None = None
+
+
 # ---------------------------------------------------------------- helpers
 
 
@@ -295,4 +320,104 @@ def evaluate_storage(record: dict, now: datetime, cfg: Config) -> StorageFlag | 
         recommended_action=action,
         alert=alert,
         remediation=remediation,
+    )
+
+
+# ---------------------------------------------------------------- inventory
+
+
+def _ttl_to_mins(ttl: str | None) -> int | None:
+    if not ttl:
+        return None
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)\s*s\s*$", str(ttl))
+    return round(float(m.group(1)) / 60) if m else None
+
+
+def summarize_compute(record: dict, flag: ComputeFlag | None) -> ComputeInventory:
+    platform = record.get("platform") or "databricks"
+    state = record.get("state") or "UNKNOWN"
+    workers = record.get("num_workers") or 0
+    if platform == "dataproc":
+        node = record.get("master_machine_type") or "unknown"
+        size_label = f"Single-Node ({node})" if workers == 0 else f"1+{workers}× {node}"
+        auto_stop = _ttl_to_mins(record.get("idle_delete_ttl"))
+    else:
+        autoscale_min = record.get("autoscale_min")
+        autoscale_max = record.get("autoscale_max")
+        node = record.get("node_type_id") or record.get("driver_node_type_id") or "unknown"
+        if autoscale_min is not None and autoscale_max is not None:
+            size_label = f"{autoscale_min}–{autoscale_max}× {node}"
+        elif workers == 0:
+            cores = record.get("driver_cores")
+            size_label = f"Single-Node ({cores} vCPU)" if cores else f"Single-Node ({node})"
+        else:
+            size_label = f"1+{workers}× {node}"
+        auto_stop = int(record.get("autotermination_minutes") or 0)
+    status = "HEALTHY" if flag is None else ("ALERT" if flag.alert else "FLAGGED")
+    return ComputeInventory(
+        platform=platform,
+        resource_type="cluster",
+        resource_id=record.get("cluster_id") or "",
+        resource_name=record.get("cluster_name") or record.get("cluster_id") or "?",
+        state=state,
+        size_label=size_label,
+        auto_stop_mins=auto_stop,
+        status=status,
+        violations=list(flag.violations) if flag else [],
+    )
+
+
+def summarize_warehouse(record: dict) -> ComputeInventory:
+    size = record.get("cluster_size") or "Unknown"
+    wtype = (record.get("warehouse_type") or "").title()
+    size_label = f"{size} · {wtype}" if wtype else size
+    auto_stop = int(record.get("auto_stop_mins") or 0)
+    violations = ["NO_AUTO_STOP"] if auto_stop == 0 else []
+    status = "FLAGGED" if violations else "HEALTHY"
+    return ComputeInventory(
+        platform=record.get("platform") or "databricks-sql",
+        resource_type="warehouse",
+        resource_id=record.get("warehouse_id") or "",
+        resource_name=record.get("warehouse_name") or record.get("warehouse_id") or "?",
+        state=record.get("state") or "UNKNOWN",
+        size_label=size_label,
+        auto_stop_mins=auto_stop,
+        status=status,
+        violations=violations,
+    )
+
+
+def summarize_storage(record: dict, flag: StorageFlag | None, now: datetime, cfg: Config) -> TableInventory:
+    detail = record.get("detail") or {}
+    table = record.get("table") or detail.get("name") or "?"
+    file_count = int(detail.get("numFiles") or 0)
+    size_bytes = int(detail.get("sizeInBytes") or 0)
+    avg_mb = (size_bytes / file_count / MB) if file_count else 0.0
+    history = record.get("history") or []
+    commit_times = [_iso_to_dt(h.get("timestamp")) for h in history]
+    last_commit = max((dt for dt in commit_times if dt), default=None)
+    last_commit_utc = last_commit.strftime("%Y-%m-%d %H:%M:%S") if last_commit else None
+    if flag is not None:
+        return TableInventory(
+            table=flag.table,
+            file_count=flag.file_count,
+            size_gb=flag.size_gb,
+            avg_file_size_mb=flag.avg_file_size_mb,
+            stale_snapshots_count=flag.stale_snapshots_count,
+            reclaimable_space_gb=flag.reclaimable_space_gb,
+            status=flag.recommended_action,
+            last_commit_utc=last_commit_utc,
+        )
+    properties = _parse_json(detail.get("properties"), {})
+    retention = retention_days(properties, cfg.thresholds.vacuum_retention_days)
+    stale_count, reclaimable_bytes = stale_snapshots(history, now, retention)
+    return TableInventory(
+        table=table,
+        file_count=file_count,
+        size_gb=round(size_bytes / GB, 6),
+        avg_file_size_mb=round(avg_mb, 4),
+        stale_snapshots_count=stale_count,
+        reclaimable_space_gb=round(reclaimable_bytes / GB, 3),
+        status="HEALTHY",
+        last_commit_utc=last_commit_utc,
     )
