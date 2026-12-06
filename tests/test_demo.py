@@ -12,20 +12,14 @@ spec.loader.exec_module(make_demo)
 NOW = datetime(2026, 10, 22, 2, 0, tzinfo=timezone.utc)
 
 
-def test_demo_builds_runs_with_findings(tmp_path):
+def test_demo_builds_gcp_runs_with_findings(tmp_path):
     latest = make_demo.build(tmp_path, NOW)
     cfg = make_demo.config_mod.load(tmp_path / "demo.toml")
     assert cfg.environment_name == "Demo-Lakehouse"
     d = web.load(db.connect_readonly(tmp_path / "demo.db"), cfg, NOW)
     assert len(d.runs) == 16  # weekdays 1–22 Oct
     assert d.compute and d.storage
-    assert len(d.table_inventory) == 4
-    assert any(c.resource_type == "warehouse" for c in d.compute_inventory)
-    assert latest.trend.over_budget and latest.trend.runaway
-    assert sum(r.waste_usd > cfg.thresholds.daily_waste_alert_usd for r in d.runs) == 6
-
-
-def test_demo_orders_history_extends_past_november():
-    dec = datetime(2026, 12, 6, 2, 0, tzinfo=timezone.utc)
-    hist = make_demo.orders_history(dec)
-    assert hist[-1]["timestamp"].startswith("2026-12-06")
+    assert len([t for t in d.table_inventory if t.resource_kind == "bigquery"]) == 3
+    assert len([t for t in d.table_inventory if t.resource_kind == "gcs"]) == 2
+    assert any(c.resource_type == "batch" for c in d.compute_inventory)
+    assert latest.trend.over_budget

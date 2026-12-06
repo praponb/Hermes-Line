@@ -1,4 +1,4 @@
-"""CLI: `python3 -m finops targets` (for the shell collectors) and `python3 -m finops run`."""
+"""CLI: `python3 -m finops targets`, `get`, `run`, and `web`."""
 
 from __future__ import annotations
 
@@ -41,23 +41,17 @@ def make_run_id(now_local: datetime) -> str:
     return f"run_{now_local:%Y%m%d_%H%M}_{platform.machine()}"
 
 
-def load_warehouses(run_dir: Path) -> list[dict]:
-    warehouses = []
-    for path in sorted(run_dir.glob("warehouses_*.json")):
-        if not path.name.endswith(".raw.json"):
-            warehouses += json.loads(path.read_text() or "[]")
-    return warehouses
-
-
 def load_run_dir(run_dir: Path) -> tuple[list[dict], list[dict], list[report.Note], int]:
     """Read collector outputs; returns (compute records, storage records, notes, successful targets)."""
     compute, storage, ok = [], [], 0
     for path in sorted(run_dir.glob("compute_*.json")):
-        compute += json.loads(path.read_text() or "[]")
-        ok += 1
+        if not path.name.endswith(".raw.json"):
+            compute += json.loads(path.read_text() or "[]")
+            ok += 1
     for path in sorted(run_dir.glob("storage_*.json")):
-        storage += json.loads(path.read_text() or "[]")
-        ok += 1
+        if not path.name.endswith(".raw.json"):
+            storage += json.loads(path.read_text() or "[]")
+            ok += 1
     notes = []
     errors = run_dir / "errors.jsonl"
     if errors.exists():
@@ -83,7 +77,6 @@ def cmd_run(args) -> int:
     cfg = config_mod.load(args.config)
     run_dir = Path(args.run_dir)
     compute_records, storage_records, notes, ok = load_run_dir(run_dir)
-    warehouse_records = load_warehouses(run_dir)
     if ok == 0:
         print("FinOps audit failed: no target could be collected.", file=sys.stderr)
         for n in notes:
@@ -100,8 +93,9 @@ def cmd_run(args) -> int:
         flag = rules.evaluate_compute(r, now, cfg)
         if flag:
             compute_flags.append(flag)
-        compute_inv.append(rules.summarize_compute(r, flag))
-    compute_inv.extend(rules.summarize_warehouse(w) for w in warehouse_records)
+        inv = rules.summarize_compute(r, flag, now, cfg)
+        if inv is not None:
+            compute_inv.append(inv)
 
     storage_flags: list[rules.StorageFlag] = []
     table_inv: list[rules.TableInventory] = []
@@ -142,8 +136,8 @@ def cmd_run(args) -> int:
                 host=host_label(),
                 run_id=run_id,
                 run_time_local=f"{now_local:%a %d %b %H:%M} {cfg.timezone.split('/')[-1]} time",
-                clusters_checked=len(compute_records),
-                tables_checked=len(storage_records),
+                clusters_checked=len(compute_inv),
+                tables_checked=len(table_inv),
                 compute=compute_flags,
                 storage=storage_flags,
                 trend=trend,

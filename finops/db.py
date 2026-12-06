@@ -1,4 +1,4 @@
-"""SQLite persistence (spec §5)."""
+"""SQLite persistence."""
 
 from __future__ import annotations
 
@@ -23,13 +23,13 @@ CREATE TABLE IF NOT EXISTS compute_anomalies (
     run_id TEXT,
     cluster_id TEXT NOT NULL,
     cluster_name TEXT NOT NULL,
-    violation_type TEXT NOT NULL, -- e.g., 'NO_AUTO_TERM', 'IDLE_TIMEOUT', 'OVERSIZED_DEV'
+    violation_type TEXT NOT NULL,
     hourly_rate_usd REAL,
     runtime_hours REAL,
     FOREIGN KEY(run_id) REFERENCES audit_runs(run_id)
 );
 
--- Historical snapshot of flagged tables and hygiene issues
+-- Historical snapshot of flagged storage resources (BigQuery tables / GCS buckets)
 CREATE TABLE IF NOT EXISTS storage_hygiene_flags (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT,
@@ -37,12 +37,12 @@ CREATE TABLE IF NOT EXISTS storage_hygiene_flags (
     file_count INTEGER NOT NULL,
     avg_file_size_mb REAL NOT NULL,
     stale_snapshots_count INTEGER,
-    recommended_action TEXT NOT NULL, -- 'OPTIMIZE', 'VACUUM', 'BOTH'
+    recommended_action TEXT NOT NULL,
     reclaimable_space_gb REAL,
     FOREIGN KEY(run_id) REFERENCES audit_runs(run_id)
 );
 
--- Checked compute resources (clusters and SQL warehouses, including healthy ones)
+-- Checked compute resources (Dataproc clusters, Serverless Spark batches, GCE VMs)
 CREATE TABLE IF NOT EXISTS compute_inventory (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS compute_inventory (
     FOREIGN KEY(run_id) REFERENCES audit_runs(run_id)
 );
 
--- Checked Delta tables (including healthy ones)
+-- Checked storage resources (BigQuery tables and Cloud Storage buckets)
 CREATE TABLE IF NOT EXISTS table_inventory (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS table_inventory (
     reclaimable_space_gb REAL NOT NULL,
     status TEXT NOT NULL,
     last_commit_utc TEXT,
+    resource_kind TEXT NOT NULL DEFAULT 'bigquery',
+    details TEXT NOT NULL DEFAULT '',
     FOREIGN KEY(run_id) REFERENCES audit_runs(run_id)
 );
 
@@ -81,12 +83,21 @@ CREATE INDEX IF NOT EXISTS idx_table_inventory_run ON table_inventory(run_id);
 """
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(table_inventory)")}
+    if "resource_kind" not in cols:
+        conn.execute("ALTER TABLE table_inventory ADD COLUMN resource_kind TEXT NOT NULL DEFAULT 'bigquery'")
+    if "details" not in cols:
+        conn.execute("ALTER TABLE table_inventory ADD COLUMN details TEXT NOT NULL DEFAULT ''")
+
+
 def connect(path: Path | str) -> sqlite3.Connection:
     if str(path) != ":memory:":
         Path(path).parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
 
 
@@ -175,8 +186,8 @@ def save_run(
         )
         conn.executemany(
             "INSERT INTO table_inventory (run_id, table_identifier, file_count, size_gb, avg_file_size_mb,"
-            " stale_snapshots_count, reclaimable_space_gb, status, last_commit_utc)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " stale_snapshots_count, reclaimable_space_gb, status, last_commit_utc, resource_kind, details)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (
                     run.run_id,
@@ -188,6 +199,8 @@ def save_run(
                     t.reclaimable_space_gb,
                     t.status,
                     t.last_commit_utc,
+                    t.resource_kind,
+                    t.details,
                 )
                 for t in table_inventory
             ],

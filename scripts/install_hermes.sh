@@ -8,7 +8,7 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 DEST="${HERMES_HOME:-$HOME/.hermes}/scripts/lakehouse_finops.sh"
 
 path=""
-for bin in python3 databricks gcloud jq perl; do
+for bin in python3 gcloud jq perl curl; do
   found=$(command -v "$bin") || { echo "missing required CLI: $bin" >&2; exit 1; }
   dir=$(dirname "$found")
   case ":$path:" in *":$dir:"*) ;; *) path="${path:+$path:}$dir" ;; esac
@@ -16,7 +16,7 @@ done
 
 # Settings from the Docker deploy are pinned too, since the cron worker's env is not guaranteed.
 exports=""
-for var in TZ FINOPS_CONFIG FINOPS_DB_PATH DATABRICKS_CONFIG_FILE CLOUDSDK_CONFIG; do
+for var in TZ FINOPS_CONFIG FINOPS_DB_PATH CLOUDSDK_CONFIG; do
   val=$(printenv "$var") || continue
   exports="${exports}export $var=$(printf '%q' "$val")
 "

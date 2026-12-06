@@ -1,4 +1,3 @@
-import json
 from datetime import timedelta
 
 from conftest import ms
@@ -6,106 +5,125 @@ from conftest import ms
 from finops import rules
 
 
-def dbx(now, **over):
+# ---------------------------------------------------------------- compute
+
+
+def dp_cluster(now, **over):
     rec = {
-        "platform": "databricks",
-        "cluster_id": "c1",
-        "cluster_name": "analyst-adhoc",
+        "platform": "dataproc",
+        "cluster_id": "uuid-1",
+        "cluster_name": "etl-sandbox",
         "state": "RUNNING",
-        "cluster_source": "UI",
-        "autotermination_minutes": 60,
+        "state_start_time": (now - timedelta(minutes=30)).isoformat().replace("+00:00", "Z"),
         "num_workers": 2,
-        "node_type_id": "n2-highmem-4",
-        "driver_node_type_id": "n2-highmem-4",
-        "driver_cores": 4,
-        "start_time": ms(now - timedelta(days=30)),
-        "last_restarted_time": ms(now - timedelta(minutes=30)),
+        "master_machine_type": "n2-standard-4",
+        "worker_machine_type": "n2-standard-4",
+        "idle_delete_ttl": "3600s",
     }
     rec.update(over)
     return rec
 
 
-def test_healthy_cluster_not_flagged(cfg, now):
-    assert rules.evaluate_compute(dbx(now), now, cfg) is None
-
-
-def test_no_auto_term_running_is_alert(cfg, now):
-    f = rules.evaluate_compute(dbx(now, autotermination_minutes=0), now, cfg)
-    assert f.violations == [rules.NO_AUTO_TERM]
-    assert f.alert
-
-
-def test_no_auto_term_terminated_flag_only(cfg, now):
-    f = rules.evaluate_compute(dbx(now, autotermination_minutes=0, state="TERMINATED"), now, cfg)
-    assert f.violations == [rules.NO_AUTO_TERM]
-    assert not f.alert
-    assert f.est_daily_waste_usd == 0
-
-
-def test_job_cluster_without_auto_term_is_normal(cfg, now):
-    assert rules.evaluate_compute(dbx(now, autotermination_minutes=0, cluster_source="JOB"), now, cfg) is None
-
-
-def test_idle_flag_vs_alert_thresholds(cfg, now):
-    # restarted 3h ago at 05:00 Bangkok -> also overlaps off-hours
-    f = rules.evaluate_compute(dbx(now, last_activity_time=ms(now - timedelta(hours=3))), now, cfg)
-    assert rules.IDLE_TIMEOUT in f.violations and not f.alert
-    f = rules.evaluate_compute(dbx(now, last_activity_time=ms(now - timedelta(hours=5))), now, cfg)
-    assert rules.IDLE_TIMEOUT in f.violations and f.alert
-    assert f.idle_is_activity_based
-
-
-def test_idle_falls_back_to_uptime_since_restart(cfg, now):
-    f = rules.evaluate_compute(dbx(now, last_restarted_time=ms(now - timedelta(hours=5))), now, cfg)
-    assert rules.IDLE_TIMEOUT in f.violations
-    assert f.idle_hours == 5.0
-    assert not f.idle_is_activity_based
-
-
-def test_oversized_single_node(cfg, now):
-    f = rules.evaluate_compute(dbx(now, num_workers=0, driver_cores=16, driver_node_type_id="n2-standard-16"), now, cfg)
-    assert f.violations == [rules.OVERSIZED_DEV]
-    assert f.single_node
-    autoscaling = dbx(now, num_workers=0, autoscale_min=0, autoscale_max=4, driver_cores=16)
-    assert rules.evaluate_compute(autoscaling, now, cfg) is None
-
-
-def test_off_hours_overlap(cfg, now):
-    # now = 08:00 Bangkok; running since 18:00 yesterday -> 18:00-19:00 business, 19:00-08:00 = 13h off-hours
-    start = now - timedelta(hours=14)
-    assert rules.off_hours_overlap(start, now, cfg) == 13.0
-    f = rules.evaluate_compute(dbx(now, last_restarted_time=ms(start), last_activity_time=ms(now)), now, cfg)
-    assert f.violations == [rules.OFF_HOURS]
-    # waste = hourly (driver + 2 workers, all n2-highmem-4) x 13 off-hours
-    hourly = round(3 * cfg.rates.node_hourly("n2-highmem-4"), 4)
-    assert f.hourly_rate_usd == hourly
-    assert f.est_daily_waste_usd == round(hourly * 13, 2)
-
-
-def test_waste_capped_at_24h(cfg, now):
-    f = rules.evaluate_compute(dbx(now, last_restarted_time=ms(now - timedelta(days=3))), now, cfg)
-    assert f.est_daily_waste_usd == round(3 * cfg.rates.node_hourly("n2-highmem-4") * 24, 2)
-
-
-def test_dataproc_rules(cfg, now):
+def dp_batch(now, **over):
     rec = {
-        "platform": "dataproc",
-        "cluster_id": "uuid",
-        "cluster_name": "etl-sandbox",
-        "state": "RUNNING",
-        "state_start_time": (now - timedelta(hours=6)).isoformat().replace("+00:00", "Z"),
-        "num_workers": 0,
-        "master_machine_type": "n2-standard-16",
-        "worker_machine_type": None,
-        "idle_delete_ttl": None,
+        "platform": "dataproc-serverless",
+        "cluster_id": "batch-1",
+        "cluster_name": "lakehouse-silver-20261014",
+        "state": "SUCCEEDED",
+        "create_time": (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+        "state_time": (now - timedelta(hours=1, minutes=55)).isoformat().replace("+00:00", "Z"),
+        "milli_dcu_seconds": 740_000,
+        "shuffle_gb_seconds": 75_000,
     }
+    rec.update(over)
+    return rec
+
+
+def gce_vm(now, **over):
+    rec = {
+        "platform": "gce",
+        "zone": "asia-southeast1-a",
+        "cluster_id": "vm-1",
+        "cluster_name": "dev-box",
+        "state": "RUNNING",
+        "machine_type": "n2-standard-4",
+        "last_start_timestamp": (now - timedelta(minutes=30)).isoformat().replace("+00:00", "Z"),
+        "creation_timestamp": (now - timedelta(days=10)).isoformat().replace("+00:00", "Z"),
+    }
+    rec.update(over)
+    return rec
+
+
+def test_healthy_dataproc_cluster_not_flagged(cfg, now):
+    assert rules.evaluate_compute(dp_cluster(now), now, cfg) is None
+
+
+def test_dataproc_rules_all_violations(cfg, now):
+    rec = dp_cluster(
+        now,
+        state_start_time=(now - timedelta(hours=6)).isoformat().replace("+00:00", "Z"),
+        num_workers=0,
+        master_machine_type="n2-standard-16",
+        worker_machine_type=None,
+        idle_delete_ttl=None,
+    )
     f = rules.evaluate_compute(rec, now, cfg)
     assert f.violations == [rules.DATAPROC_NO_IDLE_TTL, rules.IDLE_TIMEOUT, rules.OVERSIZED_DEV, rules.OFF_HOURS]
     assert f.alert and f.driver_cores == 16
-    rec["idle_delete_ttl"] = "3600s"
-    rec["master_machine_type"] = "n2-standard-4"
-    rec["state_start_time"] = (now - timedelta(minutes=30)).isoformat()
-    assert rules.evaluate_compute(rec, now, cfg) is None
+
+
+def test_off_hours_overlap_and_waste_cap(cfg, now):
+    # now = 08:00 Bangkok; running since 18:00 yesterday -> 18:00-19:00 business, 19:00-08:00 = 13h off-hours
+    start = now - timedelta(hours=14)
+    assert rules.off_hours_overlap(start, now, cfg) == 13.0
+    f = rules.evaluate_compute(dp_cluster(now, state_start_time=start.isoformat()), now, cfg)
+    assert f.violations == [rules.OFF_HOURS]
+    hourly = round(3 * cfg.rates.node_hourly("n2-standard-4"), 4)
+    assert f.hourly_rate_usd == hourly
+    assert f.est_daily_waste_usd == round(hourly * 13, 2)
+
+    long_running = dp_cluster(now, state_start_time=(now - timedelta(days=3)).isoformat(), idle_delete_ttl=None)
+    f2 = rules.evaluate_compute(long_running, now, cfg)
+    assert f2.est_daily_waste_usd == round(hourly * 24, 2)
+
+
+def test_dataproc_serverless_batch_rules(cfg, now):
+    assert rules.evaluate_compute(dp_batch(now), now, cfg) is None
+    # Old completed batch outside lookback window is ignored
+    old_failed = dp_batch(now, state="FAILED", create_time=(now - timedelta(days=5)).isoformat())
+    assert rules.evaluate_compute(old_failed, now, cfg) is None
+    assert rules.summarize_compute(old_failed, None, now, cfg) is None
+
+    # Failed batch within lookback window flags waste
+    failed = dp_batch(now, state="FAILED", milli_dcu_seconds=36_000_000)  # 10 DCU-hr => $0.72
+    f = rules.evaluate_compute(failed, now, cfg)
+    assert f.violations == [rules.BATCH_FAILED]
+    assert f.est_daily_waste_usd >= 0.72
+
+    # Long-running + high-cost batch alerts
+    stuck = dp_batch(
+        now,
+        state="RUNNING",
+        create_time=(now - timedelta(hours=5)).isoformat(),
+        state_time=None,
+        milli_dcu_seconds=360_000_000,  # 100 DCU-hr => $7.20
+    )
+    f2 = rules.evaluate_compute(stuck, now, cfg)
+    assert rules.BATCH_LONG_RUNNING in f2.violations
+    assert rules.BATCH_HIGH_COST in f2.violations
+    assert f2.alert
+
+
+def test_gce_vm_rules(cfg, now):
+    assert rules.evaluate_compute(gce_vm(now), now, cfg) is None
+    assert rules.evaluate_compute(gce_vm(now, state="TERMINATED", machine_type="n2-standard-16"), now, cfg) is None
+    f = rules.evaluate_compute(
+        gce_vm(now, machine_type="n2-standard-16", last_start_timestamp=(now - timedelta(hours=14)).isoformat()),
+        now,
+        cfg,
+    )
+    assert f.violations == [rules.OVERSIZED_DEV, rules.OFF_HOURS]
+    assert f.est_daily_waste_usd == round(cfg.rates.node_hourly("n2-standard-16") * 13, 2)
 
 
 def test_machine_cores():
@@ -117,77 +135,58 @@ def test_machine_cores():
 # ---------------------------------------------------------------- storage
 
 
-def table(now, files, size_mb, history=(), props=None):
+def bq_table(now, size_gb=0.01, rows=100, days_ago=1, partition="_ingested_at", clustering=("currency",)):
     return {
-        "table": "lakehouse.silver.user_events",
-        "detail": {
-            "numFiles": str(files),
-            "sizeInBytes": str(int(size_mb * rules.MB)),
-            "properties": json.dumps(props or {}),
-        },
-        "history": list(history),
+        "platform": "bigquery",
+        "resource_type": "table",
+        "table": "moukda-lakehouse.bronze_revenue.stripe_events",
+        "num_bytes": int(size_gb * rules.GB),
+        "num_long_term_bytes": 0,
+        "num_rows": rows,
+        "last_modified_ms": ms(now - timedelta(days=days_ago)),
+        "partition_field": partition,
+        "partition_type": "DAY" if partition else None,
+        "clustering_fields": list(clustering),
     }
 
 
-def commit(now, days_ago, op, **metrics):
+def gcs_bucket(rules_count=1, versioning=False):
     return {
-        "timestamp": (now - timedelta(days=days_ago)).isoformat().replace("+00:00", "Z"),
-        "operation": op,
-        "operationMetrics": json.dumps({k: str(v) for k, v in metrics.items()}),
+        "platform": "gcs",
+        "resource_type": "bucket",
+        "bucket_name": "dataproc-staging",
+        "table": "gs://dataproc-staging",
+        "location": "ASIA-SOUTHEAST1",
+        "storage_class": "STANDARD",
+        "versioning_enabled": versioning,
+        "lifecycle_rules": rules_count,
+        "soft_delete_seconds": 604800,
     }
 
 
-def test_small_table_not_flagged(cfg, now):
-    # 1 file of 6 KB: tiny avg file size, but nothing to compact
-    assert rules.evaluate_storage(table(now, 1, 0.006), now, cfg) is None
+def test_healthy_bigquery_table_not_flagged(cfg, now):
+    assert rules.evaluate_storage(bq_table(now), now, cfg) is None
+    # Small unpartitioned table below 1 GB threshold is not flagged
+    assert rules.evaluate_storage(bq_table(now, size_gb=0.1, partition=None, clustering=()), now, cfg) is None
 
 
-def test_optimize_flag_and_alert(cfg, now):
-    f = rules.evaluate_storage(table(now, 200, 200 * 50), now, cfg)
-    assert f.recommended_action == "OPTIMIZE" and not f.alert
-    f = rules.evaluate_storage(table(now, 14200, 14200 * 4.2), now, cfg)
-    assert f.alert and f.avg_file_size_mb == 4.2
-    assert f.remediation == ["OPTIMIZE lakehouse.silver.user_events;"]
-
-
-def test_large_files_many_count_flags_optimize(cfg, now):
-    f = rules.evaluate_storage(table(now, 1500, 1500 * 256), now, cfg)
-    assert f.recommended_action == "OPTIMIZE" and not f.alert
-
-
-def test_vacuum_from_history(cfg, now):
-    history = [
-        commit(now, 20, "VACUUM END"),
-        commit(now, 15, "OPTIMIZE", numRemovedFiles=400, numRemovedBytes=100 * rules.GB),  # vacuumable
-        commit(now, 10, "MERGE", numTargetFilesRemoved=10, numTargetBytesRemoved=40 * rules.GB),  # vacuumable
-        commit(now, 9, "WRITE", numFiles=3),  # append, removes nothing
-        commit(now, 2, "DELETE", numRemovedFiles=5, numRemovedBytes=rules.GB),  # inside retention
-        commit(now, 25, "OPTIMIZE", numRemovedFiles=9, numRemovedBytes=rules.GB),  # before last vacuum
-    ]
-    f = rules.evaluate_storage(table(now, 10, 10 * 200, history), now, cfg)
-    assert f.recommended_action == "VACUUM"
-    assert f.stale_snapshots_count == 2
-    assert f.reclaimable_space_gb == 140.0
-    assert f.remediation == ["VACUUM lakehouse.silver.user_events RETAIN 168 HOURS;"]
-
-
-def test_vacuum_respects_table_retention(cfg, now):
-    history = [commit(now, 10, "DELETE", numRemovedFiles=1, numRemovedBytes=rules.GB)]
-    props = {"delta.deletedFileRetentionDuration": "interval 14 days"}
-    assert rules.evaluate_storage(table(now, 10, 2000, history, props), now, cfg) is None
-    history = [commit(now, 20, "DELETE", numRemovedFiles=1, numRemovedBytes=rules.GB)]
-    f = rules.evaluate_storage(table(now, 10, 2000, history, props), now, cfg)
-    assert f.remediation == ["VACUUM lakehouse.silver.user_events RETAIN 336 HOURS;"]
-
-
-def test_both_actions(cfg, now):
-    history = [commit(now, 9, "OPTIMIZE", numRemovedFiles=1, numRemovedBytes=rules.GB)]
-    f = rules.evaluate_storage(table(now, 3000, 3000 * 10, history), now, cfg)
-    assert f.recommended_action == "BOTH" and f.alert
+def test_bigquery_partition_cluster_and_stale_flags(cfg, now):
+    f = rules.evaluate_storage(bq_table(now, size_gb=12.0, partition=None, clustering=()), now, cfg)
+    assert f.recommended_action == "PARTITION+CLUSTER"
+    assert f.alert  # >= 10x partition min GB
     assert len(f.remediation) == 2
 
+    stale = rules.evaluate_storage(bq_table(now, size_gb=2.0, days_ago=120), now, cfg)
+    assert stale.recommended_action == "ARCHIVE"
+    assert stale.stale_snapshots_count == 120
+    assert stale.reclaimable_space_gb == 2.0
 
-def test_retention_parsing():
-    assert rules.retention_days({"delta.deletedFileRetentionDuration": "interval 168 hours"}, 7) == 7
-    assert rules.retention_days({"delta.deletedFileRetentionDuration": "interval 2 weeks"}, 7) == 14
-    assert rules.retention_days({}, 7) == 7
+
+def test_gcs_bucket_lifecycle_rules(cfg, now):
+    assert rules.evaluate_storage(gcs_bucket(rules_count=2), now, cfg) is None
+    f = rules.evaluate_storage(gcs_bucket(rules_count=0, versioning=False), now, cfg)
+    assert f.recommended_action == "LIFECYCLE" and not f.alert
+    assert "gcloud storage buckets update gs://dataproc-staging" in f.remediation[0]
+
+    f_ver = rules.evaluate_storage(gcs_bucket(rules_count=0, versioning=True), now, cfg)
+    assert f_ver.recommended_action == "LIFECYCLE" and f_ver.alert

@@ -1,56 +1,63 @@
-# Lakehouse FinOps & Table Hygiene Auditor configuration.
-# Credentials are NOT stored here: Databricks uses ~/.databrickscfg profiles, GCP uses gcloud ADC.
+# Lakehouse FinOps & Table Hygiene Auditor configuration (GCP-native).
+# Credentials are NOT stored here: GCP uses gcloud ADC or service-account login.
 
 environment_name = "Production-Lakehouse"
 timezone = "Asia/Bangkok"
 db_path = "~/.hermes/audit/lakehouse_finops.db"
-# Hard stop for the whole run (spec §6: 15 minutes).
+# Hard stop for the whole run (15 minutes).
 timeout_sec = 900
-
-[[databricks]]
-profile = "lakehouse-audit"
-# SQL warehouse used for DESCRIBE DETAIL / DESCRIBE HISTORY (Serverless Starter Warehouse, auto-stop 10 min).
-warehouse_id = "1525087559b13da2"
-# catalog.schema targets for the storage hygiene audit.
-schemas = ["lakehouse.bronze", "lakehouse.silver", "lakehouse.gold"]
 
 [gcp]
 enabled = true
 project = "moukda-lakehouse"
 regions = ["asia-southeast1", "asia-southeast3"]
+# BigQuery datasets to inspect (leave empty to inspect all datasets in the project).
+bigquery_datasets = ["bronze_revenue", "silver_revenue", "gold_revenue"]
+audit_dataproc_clusters = true
+audit_dataproc_batches = true
+audit_gce = true
+audit_bigquery = true
+audit_gcs = true
+batch_lookback_hours = 72   # inspect Dataproc Serverless Spark batches created within this window
 
 [thresholds]
-# Compute (spec §4 Module A, §7)
+# Compute — Dataproc Clusters & Compute Engine VMs
 idle_flag_hours = 2.0
 idle_alert_hours = 4.0
 oversized_driver_cores = 16
 business_hours_start = 8    # local time, inclusive
 business_hours_end = 19     # local time, exclusive
 off_hours_flag_hours = 1.0  # min off-hours runtime in the last 24h to flag
-# Storage (spec §4 Module B flags, §7 alerts)
-optimize_avg_file_mb = 128.0
-optimize_file_count = 1000
-optimize_min_files = 50     # tables with fewer files cannot meaningfully be compacted
-alert_avg_file_mb = 32.0
-alert_file_count = 2000
-vacuum_retention_days = 7   # used when the table has no delta.deletedFileRetentionDuration
-# Cost (spec §6, §7)
+# Compute — Dataproc Serverless Spark Batches
+batch_max_hours = 2.0       # running/pending longer than this flags BATCH_LONG_RUNNING
+batch_high_cost_usd = 5.0   # single batch exceeding this flags BATCH_HIGH_COST
+# Storage — BigQuery Tables
+bq_partition_min_gb = 1.0   # unpartitioned tables >= this size flag BQ_UNPARTITIONED
+bq_cluster_min_gb = 1.0     # unclustered tables >= this size flag BQ_UNCLUSTERED
+bq_stale_days = 90          # unmodified >= this many days (and >= bq_stale_min_gb) flags BQ_STALE_TABLE
+bq_stale_min_gb = 0.5
+# Storage — Cloud Storage (GCS) Buckets
+gcs_require_lifecycle = true
+# Cost trend
 baseline_days = 7
 runaway_ratio = 1.5
 daily_waste_alert_usd = 100.0
 
 [rates]
-# Estimated all-in USD per node-hour (DBU + VM), list prices as of 2026-10-13:
-#   Databricks on GCP, Premium tier, All-Purpose Compute at $0.55/DBU
-#     (databricks.com/product/pricing/product-pricing/instance-types)
-#   + Compute Engine on-demand VM price in asia-southeast1
-#     (cloud.google.com/products/compute/pricing/general-purpose)
-# Excludes disks, network and any negotiated discounts.
-# Fallback for node types not listed below.
-default_node_hourly_usd = 1.00
+# Estimated GCP on-demand USD per hour in asia-southeast1 (Singapore).
+# Excludes persistent disks, network egress and negotiated discounts.
+default_node_hourly_usd = 0.25
+# Dataproc Serverless Spark (asia-southeast1): DCU-hour + shuffle storage GB-hour.
+dataproc_dcu_hourly_usd = 0.072
+dataproc_shuffle_gb_hourly_usd = 0.0001
 
 [rates.node_types]
-"n2-standard-4" = 0.64   # 0.72 DBU/h ($0.396) + VM $0.2396
-"n2-highmem-4" = 0.85    # 0.96 DBU/h ($0.528) + VM $0.3232
-"n2-standard-16" = 2.54  # 2.88 DBU/h ($1.584) + VM $0.9584
-"n2-highmem-16" = 3.40   # 3.84 DBU/h ($2.112) + VM $1.2929
+"e2-medium" = 0.039
+"e2-standard-2" = 0.078
+"e2-standard-4" = 0.156
+"e2-standard-8" = 0.312
+"n2-standard-4" = 0.240
+"n2-highmem-4" = 0.323
+"n2-standard-8" = 0.480
+"n2-standard-16" = 0.958
+"n2-highmem-16" = 1.293

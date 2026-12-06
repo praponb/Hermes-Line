@@ -1,13 +1,15 @@
-"""Plain-text triage brief for LINE (spec §7, adapted: LINE renders no markdown)."""
+"""Plain-text triage brief for LINE (LINE renders no markdown)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
 from finops.rules import (
+    BATCH_FAILED,
+    BATCH_HIGH_COST,
+    BATCH_LONG_RUNNING,
     DATAPROC_NO_IDLE_TTL,
     IDLE_TIMEOUT,
-    NO_AUTO_TERM,
     OFF_HOURS,
     OVERSIZED_DEV,
     ComputeFlag,
@@ -43,44 +45,54 @@ def _usd(v: float) -> str:
     return f"${v:,.2f}"
 
 
-def _size(mb: float) -> str:
-    return f"{mb * 1024:,.0f} KB" if mb < 1 else f"{mb:,.1f} MB"
+def _platform_tag(platform: str) -> str:
+    return {
+        "dataproc": "Dataproc",
+        "dataproc-serverless": "Serverless Spark",
+        "gce": "GCE",
+    }.get(platform, platform)
 
 
 def _compute_line(f: ComputeFlag) -> str:
-    parts = [f.cluster_name if f.platform == "databricks" else f"{f.cluster_name} (Dataproc)"]
+    parts = [f"{f.cluster_name} ({_platform_tag(f.platform)})"]
     if f.single_node:
         parts.append(f"Single-Node ({f.driver_cores} vCPU)" if f.driver_cores else "Single-Node")
     state = f.state
-    if f.state in {"RUNNING", "RESIZING", "UPDATING"} and f.idle_hours:
-        state += f" ({'idle' if f.idle_is_activity_based else 'up'} {f.idle_hours:.1f}h)"
+    if f.state in {"RUNNING", "RESIZING", "UPDATING", "PENDING"} and f.runtime_hours:
+        state += f" (up {f.runtime_hours:.1f}h)"
     parts.append(state)
     labels = {
-        NO_AUTO_TERM: "No auto-term",
-        IDLE_TIMEOUT: "Idle timeout",
-        OVERSIZED_DEV: "Oversized single-node",
-        OFF_HOURS: f"Off-hours {f.off_hours_24h:.1f}h/24h",
         DATAPROC_NO_IDLE_TTL: "No idle-delete TTL",
+        IDLE_TIMEOUT: "Idle timeout",
+        OVERSIZED_DEV: "Oversized instance",
+        OFF_HOURS: f"Off-hours {f.off_hours_24h:.1f}h/24h",
+        BATCH_FAILED: "Batch failed",
+        BATCH_LONG_RUNNING: f"Long running ({f.runtime_hours:.1f}h)",
+        BATCH_HIGH_COST: "High batch cost",
     }
-    parts.append(", ".join(labels[v] for v in f.violations))
+    parts.append(", ".join(labels.get(v, v) for v in f.violations))
     if f.est_daily_waste_usd:
-        parts.append(f"Est. waste ~${f.est_daily_waste_usd:,.0f}/day")
+        parts.append(f"Est. waste ~{_usd(f.est_daily_waste_usd)}")
     if f.alert and f.state == "RUNNING":
-        parts.append("Action: terminate / set auto-term")
+        parts.append("Action: terminate / add idle TTL")
     return f"{'🔴' if f.alert else '•'} " + " | ".join(parts)
 
 
 def _storage_lines(f: StorageFlag) -> list[str]:
-    parts = [f.table]
-    if f.recommended_action in {"OPTIMIZE", "BOTH"}:
-        parts.append(f"{f.file_count:,} files (avg {_size(f.avg_file_size_mb)})")
-    if f.recommended_action in {"VACUUM", "BOTH"}:
-        stale = f"{f.stale_snapshots_count} unvacuumed commits past retention"
-        if f.reclaimable_space_gb:
-            stale += f" (~{f.reclaimable_space_gb:,.1f} GB)"
-        parts.append(stale)
+    parts = [f.table, f.recommended_action]
+    if f.resource_kind == "gcs":
+        parts.append("0 lifecycle rules")
+        if f.details:
+            parts.append(f.details)
+    else:
+        if f.size_gb:
+            parts.append(f"{f.size_gb:,.2f} GB ({f.file_count:,} rows)")
+        if f.stale_snapshots_count:
+            parts.append(f"unmodified {f.stale_snapshots_count}d")
+        if f.details:
+            parts.append(f.details)
     lines = [f"{'🔴' if f.alert else '•'} " + " | ".join(parts)]
-    lines += [f"   ↳ {sql}" for sql in f.remediation]
+    lines += [f"   ↳ {cmd}" for cmd in f.remediation]
     return lines
 
 
@@ -120,8 +132,8 @@ def has_alert(r: ReportInput) -> bool:
 def render(r: ReportInput) -> str:
     if not r.compute and not r.storage and not r.trend.runaway and not r.trend.over_budget:
         lines = [
-            f"✅ Lakehouse FinOps audit: all clear ({r.environment}, "
-            f"{r.clusters_checked} clusters / {r.tables_checked} tables checked, {r.run_id})"
+            f"✅ GCP Lakehouse FinOps audit: all clear ({r.environment}, "
+            f"{r.clusters_checked} compute / {r.tables_checked} storage checked, {r.run_id})"
         ]
         return "\n".join(lines + _note_lines(r))
 
@@ -136,18 +148,18 @@ def render(r: ReportInput) -> str:
 def _render_full(r: ReportInput, limit: int) -> str:
     icon = "🚨" if has_alert(r) else "⚠️"
     lines = [
-        f"{icon} Lakehouse FinOps & Table Hygiene Audit",
-        f"Host: {r.host} | {r.run_time_local} | Workspace: {r.environment}",
+        f"{icon} GCP Lakehouse FinOps & Storage Hygiene Audit",
+        f"Host: {r.host} | {r.run_time_local} | Environment: {r.environment}",
     ]
     if r.compute:
-        lines += ["", f"Compute inefficiencies ({len(r.compute)} of {r.clusters_checked} clusters)"]
+        lines += ["", f"Compute inefficiencies ({len(r.compute)} of {r.clusters_checked} resources)"]
         ranked = sorted(r.compute, key=lambda f: (not f.alert, -f.est_daily_waste_usd))
         lines += [_compute_line(f) for f in ranked[:limit]]
         if len(ranked) > limit:
             lines.append(f"… +{len(ranked) - limit} more in DB")
     if r.storage:
-        lines += ["", f"Storage hygiene ({len(r.storage)} of {r.tables_checked} tables)"]
-        ranked = sorted(r.storage, key=lambda f: (not f.alert, -f.file_count, -f.reclaimable_space_gb))
+        lines += ["", f"Storage hygiene ({len(r.storage)} of {r.tables_checked} resources)"]
+        ranked = sorted(r.storage, key=lambda f: (not f.alert, -f.size_gb, f.table))
         for f in ranked[:limit]:
             lines += _storage_lines(f)
         if len(ranked) > limit:
