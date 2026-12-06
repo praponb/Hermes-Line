@@ -71,9 +71,15 @@ def test_cli_run_end_to_end(tmp_path, cfg, now):
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     (run_dir / "compute_databricks_lakehouse-audit.json").write_text("[]")
+    (run_dir / "warehouses_databricks_lakehouse-audit.json").write_text(json.dumps([
+        {"platform": "databricks-sql", "warehouse_id": "wh1", "warehouse_name": "Starter",
+         "state": "STOPPED", "cluster_size": "Small", "warehouse_type": "SERVERLESS", "auto_stop_mins": 10}
+    ]))
     (run_dir / "storage_lakehouse-audit.json").write_text(json.dumps([
         {"table": "lakehouse.silver.t", "detail": {"numFiles": "3000", "sizeInBytes": str(3000 * rules.MB)},
-         "history": []}
+         "history": []},
+        {"table": "lakehouse.gold.ok", "detail": {"numFiles": "2", "sizeInBytes": str(20 * 1024)},
+         "history": [{"timestamp": "2026-10-13T05:00:00.000Z", "operation": "WRITE", "operationMetrics": "{}"}]},
     ]))
     (run_dir / "errors.jsonl").write_text(json.dumps({"level": "warn", "target": "dataproc:x", "message": "boom"}) + "\n")
     dbp = tmp_path / "a.db"
@@ -81,6 +87,9 @@ def test_cli_run_end_to_end(tmp_path, cfg, now):
     conn = db.connect(dbp)
     assert conn.execute("SELECT total_storage_flagged_gb FROM audit_runs").fetchone()[0] > 2.9
     assert conn.execute("SELECT table_identifier FROM storage_hygiene_flags").fetchone()[0] == "lakehouse.silver.t"
+    assert conn.execute("SELECT COUNT(*) FROM table_inventory").fetchone()[0] == 2
+    assert conn.execute("SELECT status FROM table_inventory WHERE table_identifier='lakehouse.gold.ok'").fetchone()[0] == "HEALTHY"
+    assert conn.execute("SELECT resource_name, status FROM compute_inventory").fetchone() == ("Starter", "HEALTHY")
 
 
 def test_cli_run_fails_when_nothing_collected(tmp_path, capsys):

@@ -9,7 +9,7 @@ import html
 import math
 import sqlite3
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,14 +52,44 @@ class StorageRow:
 
 
 @dataclass
+class ComputeInventoryRow:
+    platform: str
+    resource_type: str
+    resource_name: str
+    state: str
+    size_label: str
+    auto_stop_mins: int | None
+    status: str
+    violations: str
+
+
+@dataclass
+class TableInventoryRow:
+    table: str
+    file_count: int
+    size_gb: float
+    avg_file_size_mb: float
+    stale_snapshots_count: int
+    reclaimable_space_gb: float
+    status: str
+    last_commit_utc: str | None
+
+
+@dataclass
 class Dashboard:
     runs: list[Run]  # oldest first
     compute: list[ComputeRow]  # findings of the latest run
     storage: list[StorageRow]
     trend: trends.Trend | None
+    compute_inventory: list[ComputeInventoryRow] = field(default_factory=list)
+    table_inventory: list[TableInventoryRow] = field(default_factory=list)
 
 
 EMPTY = Dashboard([], [], [], None)
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone())
 
 
 def _utc(ts: str) -> datetime:
@@ -67,7 +97,7 @@ def _utc(ts: str) -> datetime:
 
 
 def load(conn: sqlite3.Connection, cfg: Config, now_utc: datetime, days: int = DAYS) -> Dashboard:
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_runs'").fetchone():
+    if not _has_table(conn, "audit_runs"):
         return EMPTY
     since = (now_utc - timedelta(days=days)).strftime(trends.TS_FORMAT)
     runs = [
@@ -100,8 +130,31 @@ def load(conn: sqlite3.Connection, cfg: Config, now_utc: datetime, days: int = D
             (latest.run_id,),
         )
     ]
+    compute_inv: list[ComputeInventoryRow] = []
+    if _has_table(conn, "compute_inventory"):
+        compute_inv = [
+            ComputeInventoryRow(*row)
+            for row in conn.execute(
+                "SELECT platform, resource_type, resource_name, state, size_label, auto_stop_mins,"
+                " status, violations FROM compute_inventory WHERE run_id = ?"
+                " ORDER BY CASE status WHEN 'ALERT' THEN 0 WHEN 'FLAGGED' THEN 1 ELSE 2 END,"
+                " resource_type, resource_name",
+                (latest.run_id,),
+            )
+        ]
+    table_inv: list[TableInventoryRow] = []
+    if _has_table(conn, "table_inventory"):
+        table_inv = [
+            TableInventoryRow(*row)
+            for row in conn.execute(
+                "SELECT table_identifier, file_count, size_gb, avg_file_size_mb, stale_snapshots_count,"
+                " reclaimable_space_gb, status, last_commit_utc FROM table_inventory WHERE run_id = ?"
+                " ORDER BY CASE status WHEN 'HEALTHY' THEN 1 ELSE 0 END, table_identifier",
+                (latest.run_id,),
+            )
+        ]
     trend = trends.compute(conn, cfg, latest.run_id, latest.waste_usd, latest.ts_utc)
-    return Dashboard(runs, compute, storage, trend)
+    return Dashboard(runs, compute, storage, trend, compute_inv, table_inv)
 
 
 def _usd(v: float | None) -> str:
@@ -112,8 +165,44 @@ def _num(v: float | None, fmt: str = ",.1f") -> str:
     return "–" if v is None else format(v, fmt)
 
 
+def _size_gb(gb: float) -> str:
+    if gb <= 0:
+        return "0 B"
+    mb = gb * 1024
+    if mb < 1:
+        return f"{mb * 1024:,.1f} KB"
+    if gb < 1:
+        return f"{mb:,.1f} MB"
+    return f"{gb:,.2f} GB"
+
+
+def _avg_file_mb(mb: float) -> str:
+    if mb <= 0:
+        return "0 B"
+    if mb < 1:
+        return f"{mb * 1024:,.1f} KB"
+    return f"{mb:,.1f} MB"
+
+
+def _auto_stop(mins: int | None) -> str:
+    if mins is None:
+        return "None"
+    return "Off" if mins == 0 else f"{mins} min"
+
+
 def _local(cfg: Config, ts: datetime, fmt: str = "%a %d %b %H:%M") -> str:
     return ts.astimezone(cfg.tz).strftime(fmt)
+
+
+def _badge(status: str) -> str:
+    upper = status.upper()
+    if upper in {"HEALTHY", "ALL CLEAR"}:
+        cls = "badge ok"
+    elif upper in {"ALERT", "BOTH"}:
+        cls = "badge alert"
+    else:
+        cls = "badge warn"
+    return f'<span class="{cls}">{html.escape(status)}</span>'
 
 
 def _waste_chart(cfg: Config, runs: list[Run]) -> str:
@@ -175,17 +264,51 @@ def _tile(label: str, value: str, sub: str = "", alert: bool = False) -> str:
     )
 
 
-def _table(headers: list[str], rows: list[list[str]], numeric: set[int], empty: str) -> str:
+def _table(
+    headers: list[str],
+    rows: list[list[str]],
+    numeric: set[int],
+    empty: str,
+    *,
+    region_id: str = "",
+    raw_cols: set[int] | None = None,
+) -> str:
     if not rows:
         return f'<p class="empty">{html.escape(empty)}</p>'
-    th = "".join(f'<th class="{"num" if i in numeric else ""}">{html.escape(h)}</th>' for i, h in enumerate(headers))
+    raw = raw_cols or set()
+    th = "".join(
+        f'<th scope="col" class="{"num" if i in numeric else ""}">{html.escape(h)}</th>'
+        for i, h in enumerate(headers)
+    )
     body = "".join(
         "<tr>"
-        + "".join(f'<td class="{"num" if i in numeric else ""}">{html.escape(c)}</td>' for i, c in enumerate(row))
+        + "".join(
+            f'<td class="{"num" if i in numeric else ""}">{c if i in raw else html.escape(c)}</td>'
+            for i, c in enumerate(row)
+        )
         + "</tr>"
         for row in rows
     )
-    return f'<div class="scroll"><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table></div>'
+    attrs = f' tabindex="0" role="region" aria-labelledby="{html.escape(region_id)}"' if region_id else ""
+    return f'<div class="scroll"{attrs}><table><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table></div>'
+
+
+def _compute_tile_sub(d: Dashboard) -> str:
+    if not d.compute_inventory:
+        return "latest run"
+    clusters = sum(1 for c in d.compute_inventory if c.resource_type == "cluster")
+    warehouses = sum(1 for c in d.compute_inventory if c.resource_type == "warehouse")
+    parts = [f"{clusters} cluster{'s' if clusters != 1 else ''}"]
+    if warehouses:
+        parts.append(f"{warehouses} warehouse{'s' if warehouses != 1 else ''}")
+    return " · ".join(parts) + " checked"
+
+
+def _storage_tile_sub(d: Dashboard) -> str:
+    if not d.table_inventory:
+        return f"{len(d.storage)} tables"
+    total_gb = sum(t.size_gb for t in d.table_inventory)
+    return f"{len(d.storage)} of {len(d.table_inventory)} tables · {_size_gb(total_gb)} total"
 
 
 def render(cfg: Config, d: Dashboard, user: str | None, now_utc: datetime) -> str:
@@ -209,19 +332,75 @@ def render(cfg: Config, d: Dashboard, user: str | None, now_utc: datetime) -> st
                 f'<p class="warn">No successful audit for {age_days:.0f} days. Check the job with'
                 f" <code>hermes cron runs 27f143f1b1ae</code>.</p>"
             )
+        if t.runaway or t.over_budget or any(c.status == "ALERT" for c in d.compute_inventory):
+            overall = _badge("Alert")
+        elif d.compute or d.storage or any(c.status == "FLAGGED" for c in d.compute_inventory):
+            overall = _badge("Attention")
+        else:
+            overall = _badge("All Clear")
         tiles = "".join(
             [
                 _tile("Est. daily waste", _usd(latest.waste_usd), vs, t.runaway or t.over_budget),
-                _tile("Clusters flagged", str(latest.compute_flagged), "latest run"),
-                _tile("Storage flagged", f"{latest.storage_flagged_gb:,.1f} GB", f"{len(d.storage)} tables"),
+                _tile("Clusters flagged", str(latest.compute_flagged), _compute_tile_sub(d)),
+                _tile("Storage flagged", f"{latest.storage_flagged_gb:,.1f} GB", _storage_tile_sub(d)),
                 _tile("Runs", str(len(d.runs)), f"last {DAYS} days"),
             ]
         )
+        inv_sections = ""
+        if d.table_inventory:
+            table_inv = _table(
+                ["Table", "Status", "Files", "Total size", "Avg file", "Stale commits", "Last commit (Bangkok)"],
+                [
+                    [
+                        r.table,
+                        _badge(r.status),
+                        f"{r.file_count:,}",
+                        _size_gb(r.size_gb),
+                        _avg_file_mb(r.avg_file_size_mb),
+                        f"{r.stale_snapshots_count:,}",
+                        _local(cfg, _utc(r.last_commit_utc)) if r.last_commit_utc else "–",
+                    ]
+                    for r in d.table_inventory
+                ],
+                {2, 3, 4, 5},
+                "",
+                region_id="h-table-inv",
+                raw_cols={1},
+            )
+            inv_sections += (
+                f'<section class="card"><h2 id="h-table-inv">Delta tables · {len(d.table_inventory)} checked</h2>'
+                f"{table_inv}</section>"
+            )
+        if d.compute_inventory:
+            compute_inv = _table(
+                ["Resource", "Type", "State", "Size", "Auto-stop", "Status", "Notes"],
+                [
+                    [
+                        c.resource_name,
+                        "SQL Warehouse" if c.resource_type == "warehouse" else c.platform.title(),
+                        c.state,
+                        c.size_label,
+                        _auto_stop(c.auto_stop_mins),
+                        _badge(c.status),
+                        c.violations or "–",
+                    ]
+                    for c in d.compute_inventory
+                ],
+                {4},
+                "",
+                region_id="h-compute-inv",
+                raw_cols={5},
+            )
+            inv_sections += (
+                f'<section class="card"><h2 id="h-compute-inv">Compute &amp; SQL warehouses · '
+                f"{len(d.compute_inventory)} checked</h2>{compute_inv}</section>"
+            )
         compute = _table(
             ["Cluster", "Violations", "Rate/hour", "Runtime (h)"],
             [[c.cluster_name, c.violations, _usd(c.hourly_rate_usd), _num(c.runtime_hours)] for c in d.compute],
             {2, 3},
             "No compute findings in the latest run.",
+            region_id="h-compute",
         )
         storage = _table(
             ["Table", "Action", "Files", "Avg file (MB)", "Stale commits", "Reclaimable (GB)"],
@@ -238,6 +417,7 @@ def render(cfg: Config, d: Dashboard, user: str | None, now_utc: datetime) -> st
             ],
             {2, 3, 4, 5},
             "No storage findings in the latest run.",
+            region_id="h-storage",
         )
         runs = _table(
             ["Run (Bangkok time)", "Run ID", "Clusters", "Storage (GB)", "Waste/day", "Duration (s)"],
@@ -254,20 +434,23 @@ def render(cfg: Config, d: Dashboard, user: str | None, now_utc: datetime) -> st
             ],
             {2, 3, 4, 5},
             "",
+            region_id="h-runs",
         )
         main = f"""
-<p class="meta">Latest run {html.escape(_local(cfg, latest.ts_utc))} Bangkok time · {html.escape(latest.run_id)}</p>
+<p class="meta">Latest run {html.escape(_local(cfg, latest.ts_utc))} Bangkok time · {html.escape(latest.run_id)} · {overall}</p>
 {stale}
 <section class="tiles">{tiles}</section>
 <section class="card"><h2>Estimated daily waste per run</h2>{_waste_chart(cfg, d.runs)}</section>
-<section class="card"><h2>Compute findings · latest run</h2>{compute}</section>
-<section class="card"><h2>Storage hygiene · latest run</h2>{storage}</section>
-<section class="card"><h2>Runs · last {DAYS} days</h2>{runs}</section>"""
+{inv_sections}
+<section class="card"><h2 id="h-compute">Compute findings · latest run</h2>{compute}</section>
+<section class="card"><h2 id="h-storage">Storage hygiene · latest run</h2>{storage}</section>
+<section class="card"><h2 id="h-runs">Runs · last {DAYS} days</h2>{runs}</section>"""
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Lakehouse FinOps</title>
 <style>{CSS}</style>
 </head>
@@ -283,13 +466,16 @@ def render(cfg: Config, d: Dashboard, user: str | None, now_utc: datetime) -> st
 
 CSS = """
 :root {
+  color-scheme: light dark;
   --bg: #f6f7f9; --card: #ffffff; --text: #1c2330; --muted: #5d6778; --line: #e3e6eb;
   --bar: #3b6fd8; --alert: #d0453a; --alert-bg: #fdeceb;
+  --ok: #1b7a46; --ok-bg: #e7f6ee; --warn: #9a5b00; --warn-bg: #fef3dc;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #12151b; --card: #1b1f27; --text: #e6e9ef; --muted: #9aa3b2; --line: #2c323d;
     --bar: #6b95ee; --alert: #f07167; --alert-bg: #3a1f1f;
+    --ok: #5cd08d; --ok-bg: #183326; --warn: #f2bd5b; --warn-bg: #382c16;
   }
 }
 * { box-sizing: border-box; }
@@ -317,12 +503,18 @@ svg { width: 100%; height: auto; display: block; }
 .bar.alert { fill: var(--alert); }
 .budget { stroke: var(--alert); stroke-dasharray: 4 4; }
 .budget-label { fill: var(--alert); }
-.scroll { overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.scroll { overflow-x: auto; max-block-size: min(460px, 75vh); }
+table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+thead th { position: sticky; inset-block-start: 0; background: var(--card); z-index: 1; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th { color: var(--muted); font-weight: 500; }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 .empty { margin: 0; }
+.badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+  letter-spacing: .02em; vertical-align: middle; }
+.badge.ok { background: var(--ok-bg); color: var(--ok); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
+.badge.alert { background: var(--alert-bg); color: var(--alert); }
 .warn { background: var(--alert-bg); border: 1px solid var(--alert); color: var(--alert); border-radius: 10px;
   padding: 10px 14px; margin: 0 0 12px; font-size: 14px; }
 """
